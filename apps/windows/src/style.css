@@ -1266,6 +1266,27 @@ kbd {
     @apply text-xs;
     color: var(--muted);
   }
+  .settings-section .orbit-segmented {
+    @apply flex min-w-0 gap-1;
+  }
+  .settings-section .orbit-segmented > button {
+    @apply inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg px-3 text-sm;
+    background: var(--raised);
+  }
+  .settings-section .orbit-segmented > button:first-child {
+    @apply rounded-l-full;
+  }
+  .settings-section .orbit-segmented > button:last-child {
+    @apply rounded-r-full;
+  }
+  .settings-section .orbit-segmented > button[aria-checked="true"] {
+    @apply rounded-full font-bold;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .settings-section .orbit-segmented svg {
+    @apply size-4;
+  }
   .segmented {
     @apply flex shrink-0 gap-1 rounded-2xl p-1;
     background: var(--surface);
