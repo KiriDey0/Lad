@@ -6,7 +6,7 @@ import android.net.Uri
 import android.util.AtomicFile
 import android.media.MediaMetadataRetriever
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.HourglassTop
 import androidx.compose.runtime.Composable
@@ -141,6 +141,23 @@ internal class TrackDownloads(context: Context) {
         }
     }
 
+    suspend fun remove(trackId: String) {
+        val id = trackId.substringBefore(':')
+        require(id.matches(Regex("[0-9]{1,32}"))) { "Некорректный ID трека" }
+        if (mutable.value[id] == false) return
+        mutable.value = mutable.value + (id to false)
+        try {
+            withContext(Dispatchers.IO) {
+                val audio = File(directory, "$id.mp3")
+                check(audio.delete() || !audio.exists()) { "Не удалось удалить скачанный трек" }
+                AtomicFile(File(directory, "$id.track.json")).delete()
+            }
+            changes.value++
+        } finally {
+            mutable.value = mutable.value - id
+        }
+    }
+
     fun uri(id: String): String? = file(id)?.let { Uri.fromFile(it).toString() }
 }
 
@@ -151,10 +168,20 @@ internal fun TrackDownloadButton(track: Track, state: MusicState, engine: MusicE
     val busy = states[id] == false
     val saved = states[id] == true || engine.trackDownloads.file(id) != null
     Tool(
-        if (saved) Icons.Outlined.Check else if (busy) Icons.Outlined.HourglassTop else Icons.Outlined.Download,
-        if (saved) "Трек скачан" else if (busy) "Скачивается" else "Скачать трек",
-        enabled = !busy && !saved && !state.demo && state.profile != null && track.available,
-        active = saved,
-        onClick = { engine.task { engine.trackDownloads.save(track, engine.api, state.settings.downloadQuality); engine.notice("Трек скачан") } },
+        if (busy) Icons.Outlined.HourglassTop else if (saved) Icons.Outlined.DeleteOutline else Icons.Outlined.Download,
+        if (busy) "Обработка загрузки" else if (saved) "Удалить скачанный трек" else "Скачать трек",
+        enabled = !busy && (saved || (!state.demo && state.profile != null && track.available)),
+        active = saved && !busy,
+        onClick = {
+            engine.task {
+                if (saved) {
+                    engine.trackDownloads.remove(track.id)
+                    engine.notice("Скачанный трек удалён")
+                } else {
+                    engine.trackDownloads.save(track, engine.api, state.settings.downloadQuality)
+                    engine.notice("Трек скачан")
+                }
+            }
+        },
     )
 }

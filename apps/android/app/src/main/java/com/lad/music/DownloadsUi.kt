@@ -40,10 +40,11 @@ internal fun DownloadSettings(state: MusicState, engine: MusicEngine, open: () -
     Label("Качество звука", 16, weight = FontWeight.Medium)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         DownloadQuality.entries.forEach { quality ->
-            FilterChip(
+            ChoiceChip(
                 selected = state.settings.downloadQuality == quality,
                 onClick = { engine.settings(engine.state.value.settings.copy(downloadQuality = quality)) },
-                label = { Text(quality.label) },
+                label = quality.label,
+                showCheck = true,
             )
         }
     }

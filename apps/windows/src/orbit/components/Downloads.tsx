@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { Segmented } from "@kiridey/orbit-ui";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Download, Play, Shuffle, Trash2 } from "lucide-react";
 import { bridge } from "../bridge";
@@ -49,9 +50,17 @@ export function DownloadSettings({ onOpen }: { onOpen: () => void }) {
     </div>
     <div className="setting-row">
       <div><strong>Качество звука</strong><p>Для воспроизведения и новых загрузок</p></div>
-      <select className="lad-button" aria-label="Качество звука" value={quality} disabled={saving}
-        onChange={async e => {
-          const selected = e.currentTarget.value as Quality;
+      <Segmented
+        label="Качество звука"
+        options={[
+          { value: "low", label: "Низкое" },
+          { value: "high", label: "Высокое" },
+        ]}
+        value={quality}
+        disabled={saving}
+        onValueChange={async value => {
+          const selected = value as Quality;
+          if (selected === quality) return;
           setSaving(true);
           setError("");
           try {
@@ -62,9 +71,8 @@ export function DownloadSettings({ onOpen }: { onOpen: () => void }) {
           } finally {
             setSaving(false);
           }
-        }}>
-        <option value="low">Низкое</option><option value="high">Высокое · до 320 кбит/с</option>
-      </select>
+        }}
+      />
     </div>
     {error && <p role="alert">{error}</p>}
   </section>;

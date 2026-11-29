@@ -43,6 +43,7 @@ export function Button({
 export function IconButton({
   icon: Icon,
   label,
+  title = label,
   active,
   className,
   ...props
@@ -55,7 +56,7 @@ export function IconButton({
     <button
       {...props}
       aria-label={label}
-      title={label}
+      title={title}
       aria-pressed={active === undefined ? undefined : active}
       className={clsx("icon-button", active && "icon-active", className)}
     >
