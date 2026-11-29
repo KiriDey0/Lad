@@ -73,6 +73,7 @@ fun PlayerMetadata(
     open: (Card) -> Unit,
     menu: (Track) -> Unit,
     compact: Boolean = false,
+    download: Boolean = false,
 ) {
     val p = LocalPalette.current
     Row(Modifier.fillMaxWidth().height(playerMetadataHeight()), verticalAlignment = Alignment.CenterVertically) {
@@ -83,7 +84,7 @@ fun PlayerMetadata(
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(
-                        Modifier.weight(1f).clickable(enabled = display.albumId.isNotBlank()) {
+                        Modifier.weight(1f, fill = false).clickable(enabled = display.albumId.isNotBlank()) {
                             open(display.albumCard())
                         }
                     ) {
@@ -91,7 +92,6 @@ fun PlayerMetadata(
                             display.title,
                             if (compact) 16 else 22,
                             weight = FontWeight.SemiBold,
-                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     Explicit(display)
@@ -115,7 +115,8 @@ fun PlayerMetadata(
                 }
             }
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(8.dp))
+        if (download && !t.isLocal) TrackDownloadButton(t, s, engine)
         Tool(
             if (t.liked) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder,
             "Нравится",

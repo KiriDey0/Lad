@@ -27,6 +27,7 @@ fun collectionTitle(section: String?) =
         "albums" -> "Альбомы"
         "artists" -> "Исполнители"
         "folders" -> "Папки"
+        "downloads" -> "Скачанное"
         else -> "Коллекция"
     }
 
@@ -270,7 +271,7 @@ fun CollectionView(
                         CollectionTile(
                             "Мои дизлайки",
                             "Треки, исключённые из рекомендаций",
-                            Icons.Outlined.HeartBroken,
+                            DislikeIcon,
                             Modifier.fillMaxWidth(),
                             dislikes,
                         )

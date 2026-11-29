@@ -15,6 +15,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -65,45 +66,6 @@ private fun Progress(s: MusicState, engine: MusicEngine, compactTimestamps: Bool
             Label(timeLabel(draft?.toLong() ?: position), 11, LocalPalette.current.muted)
             Label(timeLabel(duration), 11, LocalPalette.current.muted)
         }
-    }
-}
-
-@Composable
-fun Volume(s: MusicState, engine: MusicEngine) {
-    var draft by remember(s.output) { mutableStateOf<Float?>(null) }
-    val interaction = remember { MutableInteractionSource() }
-    val dragging by interaction.collectIsDraggedAsState()
-    LaunchedEffect(dragging) { if (!dragging) draft = null }
-    val finish = {
-        draft?.let { engine.task { engine.volume(it) } }
-        draft = null
-    }
-    val mute = { engine.task { engine.volume(if (s.volume > 0) 0f else .4f) }; Unit }
-    if (LocalOrbitDesign.current) {
-        OrbitVolumeSlider(draft ?: s.volume, { draft = it }, finish, interaction, mute)
-        return
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Tool(
-            if (s.volume == 0f) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
-            "Выключить или включить звук",
-            onClick = mute,
-        )
-        C4Slider(
-            draft ?: s.volume,
-            { draft = it },
-            Modifier.weight(1f).heightIn(min = 48.dp).semantics {
-                contentDescription = "Громкость"
-            },
-            onValueChangeFinished = finish,
-            interactionSource = interaction,
-        )
-        Label(
-            "${((draft ?: s.volume)*100).toInt()}%",
-            11,
-            LocalPalette.current.muted,
-            modifier = Modifier.width(40.dp),
-        )
     }
 }
 
@@ -183,6 +145,8 @@ fun NowView(
     val p = LocalPalette.current
     val orbitPlayer = LocalOrbitDesign.current && !fullLyrics
     val t = s.track
+    var timerOpen by remember { mutableStateOf(false) }
+    val timer by engine.sleepTimer.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var follow by remember(t?.id) { mutableStateOf(true) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
@@ -309,7 +273,7 @@ fun NowView(
                         ) {
                             CoverCarousel(s, engine, maxCoverSize = coverLimit)
                             Box(Modifier.padding(horizontal = 20.dp)) {
-                                PlayerMetadata(t, s, engine, open, menu)
+                                PlayerMetadata(t, s, engine, open, menu, download = true)
                             }
                             if (s.demo)
                                 Label(
@@ -332,58 +296,51 @@ fun NowView(
                         Spacer(Modifier.height(if (orbitPlayer) 28.dp else 8.dp))
                         Row(
                             Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                Modifier.weight(1f)
-                                    .clip(ladPanelShape(18.dp))
-                                    .background(p.surface)
-                                    .clickable(onClick = devices)
-                                    .padding(horizontal = 12.dp)
-                                    .heightIn(min = 48.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            FilledTonalIconButton(
+                                onClick = devices,
+                                modifier = Modifier.size(48.dp),
+                                shape = CircleShape,
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = p.surface,
+                                    contentColor = p.text,
+                                ),
                             ) {
                                 Icon(
-                                    if (s.output == "phone") Icons.Outlined.PhoneAndroid
-                                    else Icons.Outlined.Speaker,
-                                    null,
-                                    Modifier.size(20.dp),
-                                    tint = p.muted,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Label(
-                                    s.outputName,
-                                    12,
-                                    p.muted,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                )
-                                Icon(
-                                    Icons.Outlined.ChevronRight,
-                                    null,
-                                    Modifier.size(18.dp),
-                                    tint = p.muted,
+                                    if (s.output == "phone") Icons.Outlined.PhoneAndroid else Icons.Outlined.Speaker,
+                                    "Вывод звука: ${s.outputName}",
+                                    Modifier.size(22.dp),
                                 )
                             }
-                            Spacer(Modifier.width(8.dp))
                             Tool(
-                                if (fullLyrics) Icons.Outlined.Album
-                                else Icons.Outlined.Description,
+                                if (fullLyrics) Icons.Outlined.Album else Icons.Outlined.Description,
                                 if (fullLyrics) "Обложка" else "Полный текст",
                                 active = fullLyrics,
                                 onClick = toggleLyrics,
                             )
                             Tool(Icons.Outlined.QueueMusic, "Очередь", onClick = queue)
-                        }
-                        if (!fullLyrics) {
-                            if (orbitPlayer) Spacer(Modifier.height(16.dp))
-                            Volume(s, engine)
+                            Tool(
+                                DislikeIcon,
+                                if (t.disliked) "Снять дизлайк" else "Не нравится",
+                                active = t.disliked,
+                                enabled = !t.isLocal && s.profile != null,
+                                onClick = { engine.task { engine.dislike(t, !t.disliked) } },
+                            )
+                            Tool(
+                                Icons.Outlined.Bedtime,
+                                if (timer == null) "Таймер сна" else "Таймер сна включён",
+                                active = timer != null,
+                                onClick = { timerOpen = true },
+                            )
                         }
                     }
                 }
             }
         }
     }
+    if (timerOpen) SleepTimerSheet(engine, timer) { timerOpen = false }
 }
 
 @Composable

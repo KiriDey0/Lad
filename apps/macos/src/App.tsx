@@ -96,6 +96,9 @@ import clsx from "clsx";
 import { CollectionBrowser } from "./components/CollectionBrowser";
 import { UpdateSection } from "./components/UpdateSection";
 import { bridge } from "./bridge";
+import { Download as DownloadIcon } from "lucide-react";
+import { DownloadSettings, DownloadsPage } from "./components/Downloads";
+import { PlayerDownload } from "./components/PlayerDownload";
 import { useGlassPointer } from "./useGlassPointer";
 import {
   initialState,
@@ -160,6 +163,7 @@ type Page =
   | "releases"
   | "now"
   | "settings"
+  | "downloads"
   | "audio"
   | "equalizer"
   | "detail";
@@ -856,6 +860,7 @@ export default function App() {
                           now: "Сейчас играет",
                           settings: "Настройки",
                           audio: "Звук",
+                          downloads: "Скачанное",
                           equalizer: "Эквалайзер",
                           detail:
                             detail?.type === "artist"
@@ -923,6 +928,7 @@ export default function App() {
                   >
                     {!authenticated &&
                     page !== "settings" &&
+                    page !== "downloads" &&
                     page !== "audio" &&
                     page !== "equalizer" &&
                     page !== "collection" &&
@@ -937,6 +943,8 @@ export default function App() {
                           });
                         }}
                       />
+                    ) : page === "downloads" ? (
+                      <DownloadsPage />
                     ) : page === "settings" ? (
                       <SettingsPage
                         state={state}
@@ -945,6 +953,7 @@ export default function App() {
                         onTheme={setTheme}
                         onLogin={() => setModal("login")}
                         onDevices={() => setModal("devices")}
+                        onDownloads={() => nav("downloads")}
                         onAudio={() => nav("audio")}
                         onLogout={() => {
                           void act("logout").then(() => nav("home"));
@@ -999,7 +1008,9 @@ export default function App() {
                         onViewChange={setArtistView}
                       />
                     ) : page === "collection" ? (
-                      <CollectionBrowser
+                      <>
+                        {window.lad && <Button icon={DownloadIcon} variant="secondary" onClick={() => nav("downloads")}>Скачанное</Button>}
+                        <CollectionBrowser
                         dislikes={() => nav("dislikes")}
                         state={state}
                         refresh={refreshKey}
@@ -1036,6 +1047,7 @@ export default function App() {
                           />
                         )}
                       />
+                      </>
                     ) : page === "now" ? (
                       <LyricsPage
                         track={current}
@@ -2018,6 +2030,7 @@ function Player({
               <div className="player-track-name">
                 <TrackMetadata track={t} />
               </div>
+              <PlayerDownload track={t} enabled={!state.demo && !!state.hasMusicSession} />
             </>
           ) : (
             <>
@@ -3021,6 +3034,7 @@ function SettingsPage({
   onTheme,
   onLogin,
   onDevices,
+  onDownloads,
   onAudio,
   onLogout,
 }: {
@@ -3030,6 +3044,7 @@ function SettingsPage({
   onTheme: (theme: Theme) => void;
   onLogin: () => void;
   onDevices: () => void;
+  onDownloads: () => void;
   onAudio: () => void;
   onLogout: () => void;
 }) {
@@ -3041,6 +3056,7 @@ function SettingsPage({
         <span className="eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
         <h1>Настройки</h1>
       </div>
+      <DownloadSettings onOpen={onDownloads} />
       <section className="settings-section">
         <h2>Аккаунт и устройства</h2>
         <div className="setting-row">

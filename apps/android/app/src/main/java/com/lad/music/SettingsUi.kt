@@ -165,6 +165,7 @@ fun SettingsView(
     modifier: Modifier,
     bottom: Dp,
     restartInterface: () -> Unit,
+    openDownloads: () -> Unit,
 ) {
     val p = LocalPalette.current
     val settings = s.settings
@@ -187,6 +188,7 @@ fun SettingsView(
                 p.muted,
             )
         }
+        DownloadSettings(s, engine, openDownloads)
         Section("Оформление")
         SettingToggle("Экран блокировки", "Три стиля · ${settings.lockScreen.style.title}", settings.lockScreen.enabled) {
             engine.settings(settings.copy(lockScreen = settings.lockScreen.copy(enabled = it)))
@@ -295,7 +297,7 @@ fun SettingsView(
         )
         SettingToggle(
             "Синхронизировать громкость с устройством",
-            "Кнопки телефона управляют Ладом и Станцией. Выключено по умолчанию.",
+            "Кнопки телефона управляют Ладом и Станцией. Включено по умолчанию.",
             settings.syncVolume,
         ) {
             engine.settings(settings.copy(syncVolume = it))

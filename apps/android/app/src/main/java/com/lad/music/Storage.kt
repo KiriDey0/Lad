@@ -69,7 +69,7 @@ class Storage(private val context: Context) {
             prefs.getFloat("scale", 1f).coerceIn(.85f, 1.2f),
             prefs.getBoolean("blockExplicit", false),
             prefs.getLong("lyricOffset", 0),
-            prefs.getBoolean("syncVolume", false),
+            prefs.getBoolean("syncVolume", true),
             prefs.getFloat("waveIntensity", 100f).let { if(it.isFinite())it.coerceIn(0f,100f)else 100f },
             prefs.getFloat("waveSmoothing", 50f).let { if(it.isFinite())it.coerceIn(0f,100f)else 50f },
             LockScreenSettings.parse(prefs.getString("lockScreen", null)),
@@ -79,6 +79,8 @@ class Storage(private val context: Context) {
             prefs.getBoolean("classicDesign", false),
             runCatching { JSONArray(prefs.getString("audioBands", "") ?: "").let { (0 until it.length()).map { n -> it.optDouble(n, 0.0).toFloat() } }.takeIf { it.size == 10 } }.getOrNull()
                 ?: Settings().audioBands,
+            DownloadQuality.entries.firstOrNull { it.name == prefs.getString("downloadQuality", null) }
+                ?: DownloadQuality.HIGH,
         )
 
     fun settings(s: Settings) {
@@ -92,6 +94,7 @@ class Storage(private val context: Context) {
             .putFloat("scale", s.scale)
             .putBoolean("blockExplicit", s.blockExplicit)
             .putBoolean("syncVolume", s.syncVolume)
+            .putString("downloadQuality", s.downloadQuality.name)
             .putFloat("waveIntensity", s.waveIntensity)
             .putFloat("waveSmoothing", s.waveSmoothing)
             .putLong("lyricOffset", s.lyricOffsetMs)

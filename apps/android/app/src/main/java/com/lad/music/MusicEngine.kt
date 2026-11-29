@@ -49,6 +49,23 @@ class MusicEngine(
     private var accessToken = ""
     val api = YandexApi({ accessToken })
     val localLibrary = LocalLibrary(context)
+    internal val trackDownloads = TrackDownloads(context)
+    private val mutableSleepTimer = MutableStateFlow<SleepTimer?>(null)
+    internal val sleepTimer = mutableSleepTimer.asStateFlow()
+
+    internal fun startSleepTimer(minutes: Int?) {
+        mutableSleepTimer.value = if (minutes == null) SleepTimer.TrackEnd
+            else SleepTimer.Deadline(SystemClock.elapsedRealtime() + minutes.coerceIn(1, MAX_TIMER_MINUTES) * 60_000L)
+    }
+
+    internal fun adjustSleepTimer(minuteDelta: Int) {
+        val active = mutableSleepTimer.value as? SleepTimer.Deadline ?: return
+        mutableSleepTimer.value = SleepTimer.Deadline(
+            adjustedTimerDeadline(active.timeMs, SystemClock.elapsedRealtime(), minuteDelta),
+        )
+    }
+
+    internal fun cancelSleepTimer() { mutableSleepTimer.value = null }
     private val localMedia = LocalMediaServer(context, localLibrary)
     private val localPcm = LocalPcmCache(context)
     private suspend fun stationStream(t: Track, host: String): String = withContext(Dispatchers.IO) {
@@ -65,7 +82,12 @@ class MusicEngine(
         }
     }
     var chooseLocalFolder: (() -> Unit)? = null
-    private suspend fun stream(id:String):String = if(id.startsWith("local-track-")) withContext(Dispatchers.IO) {localLibrary.uri(id).toString()} else streamLoader?.invoke(id) ?: api.stream(id)
+    private suspend fun stream(id: String): String {
+        val stored = withContext(Dispatchers.IO) {
+            if (id.startsWith("local-track-")) localLibrary.uri(id).toString() else trackDownloads.uri(id)
+        }
+        return stored ?: streamLoader?.invoke(id) ?: api.stream(id, state.value.settings.downloadQuality)
+    }
     suspend fun collection(card:Card,page:Int=0):Catalog {
         if(card.id=="local-all-liked") {
             val local=withContext(Dispatchers.IO) {localLibrary.catalog(Card("local-liked","playlist","Мне нравится"))}
@@ -264,6 +286,11 @@ class MusicEngine(
         scope.launch {
             while (isActive) {
                 delay(200)
+                val timer = mutableSleepTimer.value
+                if (timer is SleepTimer.Deadline && SystemClock.elapsedRealtime() >= timer.timeMs) {
+                    cancelSleepTimer()
+                    task { pause() }
+                }
                 val s = state.value
                 if (s.settings.syncVolume && !s.demo && s.output == "phone") {
                     val v = deviceVolume()
@@ -382,6 +409,7 @@ class MusicEngine(
     }
 
     fun logout() {
+        cancelSleepTimer()
         operationEpoch++
         authJob?.cancel()
         station?.close()
@@ -453,7 +481,7 @@ class MusicEngine(
         val s = state.value
         val fresh =
             if (track.isLocal) withContext(Dispatchers.IO) {localLibrary.resolve(track.id)}
-            else if (!s.demo && s.settings.blockExplicit)
+            else if (!s.demo && s.settings.blockExplicit && withContext(Dispatchers.IO) { trackDownloads.file(track.id) } == null)
                 api.tracks(listOf(track.id)).firstOrNull()?.copy(liked = track.liked)
                     ?: throw IllegalStateException("Не удалось проверить маркировку 18+")
             else track
@@ -538,6 +566,19 @@ class MusicEngine(
             restorePlayback(old, epoch, e.message)
             throw e
         }
+    }
+
+    internal suspend fun playDownloaded(tracks: List<Track>, index: Int, title: String) {
+        if (state.value.output != "phone") {
+            playbackLock {
+                station?.close()
+                station = null
+                val volume = if (state.value.settings.syncVolume) deviceVolume()
+                    else phoneVolumeBeforeCast ?: state.value.volume
+                update { it.copy(output = "phone", connection = "disconnected", volume = volume) }
+            }
+        }
+        play(tracks, index, title)
     }
 
     suspend fun play(tracks: List<Track>, index: Int, source: String) = playbackLock {
@@ -655,6 +696,11 @@ class MusicEngine(
             val s = state.value
             if (expectedEntryId != null && s.track?.queueEntryId != expectedEntryId)
                 return@playbackLock
+            if (automatic && direction > 0 && mutableSleepTimer.value == SleepTimer.TrackEnd) {
+                cancelSleepTimer()
+                pause()
+                return@playbackLock
+            }
             if (
                 coverSelection != null &&
                     !acceptsCoverSelection(s, coverSelection.first, coverSelection.second)

@@ -68,6 +68,9 @@ import clsx from "clsx";
 import { CollectionBrowser } from "./components/CollectionBrowser";
 import { UpdateSection } from "./components/UpdateSection";
 import { bridge } from "./bridge";
+import { Download as DownloadIcon } from "lucide-react";
+import { DownloadSettings, DownloadsPage } from "./components/Downloads";
+import { PlayerDownload } from "./components/PlayerDownload";
 import { useGlassPointer } from "./useGlassPointer";
 import {
   initialState,
@@ -108,7 +111,7 @@ import { loadAudioSettings, saveAudioSettings } from "./audioSettings";
 import type { AudioSettings } from "./types";
 
 type Page =
-  "home" | "search" | "collection" | "liked" | "now" | "settings" | "audio" | "equalizer" | "detail";
+  "home" | "search" | "collection" | "liked" | "now" | "settings" | "audio" | "equalizer" | "detail" | "downloads";
 type Content = {
   cards: Card[];
   tracks: Track[];
@@ -628,6 +631,7 @@ export default function App() {
                         liked: "Мне нравится",
                         now: "Сейчас играет",
                         settings: "Настройки",
+                        downloads: "Скачанное",
                         audio: "Звук",
                         equalizer: "Эквалайзер",
                         detail:
@@ -679,6 +683,7 @@ export default function App() {
               >
                 {!authenticated &&
                 page !== "settings" &&
+                    page !== "downloads" &&
                 page !== "audio" &&
                 page !== "equalizer" &&
                 page !== "collection" &&
@@ -693,7 +698,9 @@ export default function App() {
                       });
                     }}
                   />
-                ) : page === "settings" ? (
+                ) : page === "downloads" ? (
+                      <DownloadsPage />
+                    ) : page === "settings" ? (
                   <SettingsPage
                     state={state}
                     act={act}
@@ -701,7 +708,8 @@ export default function App() {
                     onTheme={setTheme}
                     onLogin={() => setModal("login")}
                     onDevices={() => setModal("devices")}
-                    onAudio={() => nav("audio")}
+                    onDownloads={() => nav("downloads")}
+                        onAudio={() => nav("audio")}
                     onLogout={() => {
                       void act("logout").then(() => setPage("home"));
                     }}
@@ -723,7 +731,9 @@ export default function App() {
                     notice={notice}
                   />
                 ) : page === "collection" ? (
-                  <CollectionBrowser
+                  <>
+                        {window.lad && <Button icon={DownloadIcon} variant="secondary" onClick={() => nav("downloads")}>Скачанное</Button>}
+                        <CollectionBrowser
                     state={state}
                     refresh={refreshKey}
                     open={openCard}
@@ -742,6 +752,7 @@ export default function App() {
                       />
                     )}
                   />
+                      </>
                 ) : page === "now" ? (
                   <LyricsPage
                     track={current}
@@ -1610,6 +1621,7 @@ function Player({
               <div className="player-track-name">
                 <TrackMetadata track={t} />
               </div>
+              <PlayerDownload track={t} enabled={!state.demo && !!state.hasMusicSession} />
               <IconButton
                 icon={Heart}
                 label={t.liked ? "Убрать из любимых" : "Добавить в любимые"}
@@ -2577,6 +2589,7 @@ function SettingsPage({
   onTheme,
   onLogin,
   onDevices,
+  onDownloads,
   onAudio,
   onLogout,
 }: {
@@ -2586,6 +2599,7 @@ function SettingsPage({
   onTheme: (theme: Theme) => void;
   onLogin: () => void;
   onDevices: () => void;
+  onDownloads: () => void;
   onAudio: () => void;
   onLogout: () => void;
 }) {
@@ -2597,6 +2611,7 @@ function SettingsPage({
         <span className="eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
         <h1>Настройки</h1>
       </div>
+      <DownloadSettings onOpen={onDownloads} />
       <section className="settings-section">
         <h2>Аккаунт и устройства</h2>
         <div className="setting-row">

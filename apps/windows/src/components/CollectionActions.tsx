@@ -20,6 +20,7 @@ import {
   Heart,
   Share2,
 } from "lucide-react";
+import { Download as DownloadIcon } from "lucide-react";
 import type { Card, Collection, State, Track } from "../types";
 import { bridge } from "../bridge";
 import {
@@ -244,6 +245,17 @@ export function CollectionActionsProvider({
         run: () => bridge.open(url),
       },
     );
+    if (window.lad && state.hasMusicSession && !state.demo && /^\d+$/.test(card.id)
+        && (card.type === "album" || (card.type === "playlist" && card.owner))) {
+      rows.splice(1, 0, {
+        label: card.type === "album" ? "Скачать альбом" : "Скачать плейлист",
+        icon: DownloadIcon,
+        run: async () => {
+          if (await act("downloadStart", {kind: card.type, id: card.id, owner: card.owner}))
+            notice("Загрузка добавлена");
+        },
+      });
+    }
     if (card.id.startsWith("local-")) {
       const hidden = new Set([
         "Поделиться · скопировать ссылку",

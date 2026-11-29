@@ -411,8 +411,9 @@ class LocalLibrary:
 
 class LocalMediaServer:
     """Random per-run capabilities, original bytes, Range and a station-only LAN endpoint."""
-    def __init__(self, library):
+    def __init__(self, library, downloads=None):
         self.library = library
+        self.downloads = downloads
         self.secret = secrets.token_urlsafe(32)
         self.runner = None
         self.loopback = ''
@@ -439,8 +440,18 @@ class LocalMediaServer:
     def cover(self, key):
         return f'{self.loopback}/cover/{key}.jpg' if key and self.loopback else None
 
+    def download_cover(self, name):
+        return f'{self.loopback}/download-cover/{name}' if self.loopback else None
+
+    def audio_path(self, id_):
+        if local_id(id_):
+            return self.library.path(id_)
+        if self.downloads:
+            return self.downloads.path(id_)
+        raise LocalFileUnavailable('Аудиофайл отсутствует.')
+
     async def audio(self, id_, peer=None):
-        path = self.library.path(id_)
+        path = self.audio_path(id_)
         await self.start()
         if not peer: return f'{self.loopback}/audio/{id_}{path.suffix.lower()}'
         if path.suffix.lower() not in CAST_EXTENSIONS:
@@ -513,8 +524,11 @@ class LocalMediaServer:
             key = asset.removesuffix('.jpg')
             if len(key) != 64 or any(c not in '0123456789abcdef' for c in key): raise web.HTTPNotFound()
             path = self.library.covers / (key + '.jpg')
+        elif kind == 'download-cover' and self.downloads and request.remote == '127.0.0.1':
+            try: path = self.downloads.cover_path(asset)
+            except LocalFileUnavailable: raise web.HTTPNotFound() from None
         elif kind == 'audio':
-            try: path = self.library.path(Path(asset).stem)
+            try: path = self.audio_path(Path(asset).stem)
             except LocalFileUnavailable: raise web.HTTPNotFound() from None
             if asset.endswith('.wav') and request.remote == self.peer:
                 path = self.prepared.get(Path(asset).stem, path)

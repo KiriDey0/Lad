@@ -8,6 +8,8 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import sys
 import time
 import ssl
@@ -21,6 +23,7 @@ import aiohttp
 from yandex_music import ClientAsync
 from power_status import saving_status
 from core import Queue, cover_url, track_key
+from downloads import AudioVariant, CODECS, Downloads, select_audio, target_key
 from music import Music, track
 from wave_radio import fetch_batch, send_feedback, search_limit
 from device_identity import enrich_devices, device_ambiguous, AMBIGUOUS_DEVICE
@@ -112,7 +115,10 @@ class App:
         self.volume_backup = None
         self.local_volume_backup = None
         self.local_library = LocalLibrary(os.environ.get('LAD_DATA_DIR'), lambda data: emit('libraryChanged', data))
-        self.local_media = LocalMediaServer(self.local_library)
+        self.downloads = Downloads(self.local_library.directory.parent, lambda data: emit('downloadsChanged', data))
+        self.download_job = None
+        self.local_media = LocalMediaServer(self.local_library, self.downloads)
+        self.downloads.cover_url = self.local_media.download_cover
         self.station_local_ended = False
         self.station_pause_until = 0
 
@@ -123,7 +129,8 @@ class App:
     async def check_content(self, t):
         if not self.block_explicit:
             return
-        if not self.demo and not local_id(t.get('id')):
+        if not self.demo and not local_id(t.get('id')) and not t.get('downloaded'):
+            self.require_music()
             values = await self.music.client.tracks(t['id'])
             if not values:
                 raise ContentRestricted('Не удалось проверить маркировку трека. Фильтр 18+ включён.')
@@ -153,7 +160,8 @@ class App:
                 'deviceId': self.device_id, 'connection': self.connection, 'stationMessage': self.station_message,
                 'playback': self.playback, 'queue': self.queue.snapshot(), 'feedbackError': self.feedback_error,
                 'hasStationSession': bool(self.cookie or self.music_token), 'hasMusicSession': bool(self.music_token),
-                'blockExplicit': self.block_explicit, 'syncVolume': self.sync_volume}
+                'blockExplicit': self.block_explicit, 'syncVolume': self.sync_volume,
+                'audioQuality': self.downloads.quality}
 
     def publish(self, persist=False):
         emit('state', self.snapshot())
@@ -171,6 +179,7 @@ class App:
 
     async def login_music(self, token):
         epoch = self.operation_epoch
+        await self.stop_downloads()
         profile = await self.music.login(token)
         self.require_operation(epoch)
         self.profile = profile
@@ -178,6 +187,7 @@ class App:
         self.demo = False
         self.credentials()
         self.publish()
+        self.start_downloads()
         return self.profile
 
     def quasar_auth(self):
@@ -298,7 +308,8 @@ class App:
                  'duration': p.get('duration') or 0, 'cover': cover_url((p.get('extra') or {}).get('coverURI')),
                  'available': True}
         previous = self.station_playback
-        if (self.output == 'station' and self.queue.owned and id_ == self.expected and local_id(id_)
+        if (self.output == 'station' and self.queue.owned and id_ == self.expected
+                and (local_id(id_) or (current or {}).get('downloaded'))
                 and previous and previous['playing'] and not data.get('playing')
                 and float(p.get('duration') or 0) > 2
                 and float(p.get('progress') or 0) >= float(p['duration']) - 1.5
@@ -343,23 +354,80 @@ class App:
         if not self.music.client:
             raise ValueError('Сначала войди в Яндекс Музыку.')
 
-    async def stream(self, id_):
-        if local_id(id_): return await self.local_media.audio(id_)
+    async def audio_variant(self, id_, quality):
         self.require_music()
         values = await self.music.client.tracks_download_info(id_)
-        candidates = [d for d in values if d.codec == 'mp3'] or [d for d in values if d.codec == 'aac']
-        if not candidates:
-            raise ValueError('Яндекс не вернул доступный поток для этого трека.')
-        info = max(candidates, key=lambda d: d.bitrate_in_kbps)
+        info = select_audio(values, quality)
         url = await info.get_direct_link_async()
         if url.startswith('http://'):
             url = 'https://' + url[7:]
         if not url.startswith('https://'):
             raise ValueError('Яндекс вернул неподдерживаемый адрес аудио.')
-        return url
+        return AudioVariant(url, CODECS[info.codec], info.bitrate_in_kbps)
+
+    async def stream(self, id_):
+        if local_id(id_) or self.downloads.has(id_):
+            return await self.local_media.audio(id_)
+        return (await self.audio_variant(id_, self.downloads.quality)).url
+
+    def start_downloads(self):
+        uid = (self.profile or {}).get('uid')
+        if uid and self.music.client and not self.demo and (not self.download_job or self.download_job.done()):
+            self.download_job = self.spawn(self.downloads.run(str(uid), self.audio_variant, self.session))
+
+    async def stop_downloads(self):
+        if self.download_job:
+            self.download_job.cancel()
+            await asyncio.gather(self.download_job, return_exceptions=True)
+            self.download_job = None
+
+    async def enqueue_download(self, key):
+        self.require_music()
+        if self.demo or not self.profile:
+            raise ValueError('Сначала войди в Яндекс Музыку.')
+        account = str(self.profile['uid'])
+        client = self.music.client
+        kind, owner, id_ = key.split(':')
+        if kind == 'track':
+            existing = self.downloads.pin(id_)
+            if existing:
+                return existing
+            values = await client.tracks([id_])
+            data = {'tracks': [track(t) for t in values if track_key(t.id) == id_]}
+        else:
+            data = await self.music.collection(kind, id_, owner or None)
+        if self.music.client is not client:
+            raise ValueError('Аккаунт изменился. Повтори скачивание.')
+        result = self.downloads.enqueue(key, data, account)
+        self.start_downloads()
+        return result
+
+    async def play_tracks(self, tracks, index, source, shuffle=False):
+        epoch = self.operation_epoch
+        async with self.lock:
+            self.require_operation(epoch)
+            old, old_radio = copy.deepcopy(self.queue), self.radio
+            self.radio = None
+            try:
+                if shuffle:
+                    if not tracks:
+                        raise ValueError('В очереди нет доступных треков.')
+                    tracks = list(tracks)
+                    first = tracks.pop(random.randrange(len(tracks)))
+                    self.queue.replace([first, *tracks], 0, source)
+                    self.queue.shuffle(True)
+                else:
+                    self.queue.replace(tracks, index, source)
+                await self.start_track(self.queue.index)
+            except Exception:
+                if self.operation_epoch == epoch:
+                    self.queue, self.radio = old, old_radio
+                    self.publish()
+                raise
+        return self.snapshot()
 
     async def report_listen(self):
-        if self.demo or self.output != 'local' or not self.music.client or not self.playback['track'] or local_id(self.playback['track']['id']) or self.total_played < .5:
+        if self.demo or self.output != 'local' or not self.music.client or not self.playback['track'] or local_id(self.playback['track']['id']) or self.playback['track'].get('offlineOnly') or self.total_played < .5:
             return
         t, play_id, total, end = copy.deepcopy(self.playback['track']), self.play_id, self.total_played, self.current_position()
         try:
@@ -375,14 +443,27 @@ class App:
             raise ValueError('Выбери трек в очереди.')
         self.queue.ensure_entries()
         entry_id = self.queue.tracks[index]['queueEntryId']
-        await self.report_listen()
+        next_id = self.queue.tracks[index]['id']
+        if self.downloads.has(next_id):
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.report_listen(), .5)
+        else:
+            await self.report_listen()
         self.require_operation(epoch)
         index = self.queue.entry_index(entry_id)
         t = self.queue.tracks[index]
         if local_id(t.get('id')):
             t = dict(self.local_library.track(t['id'], self.local_media.cover, require=True), queueEntryId=t.get('queueEntryId', ''))
             self.queue.tracks[index] = t
-        if not self.demo and not local_id(t.get('id')):
+        cached = self.downloads.cached(t['id']) if not self.demo else None
+        if cached:
+            t = {**t, **{k: v for k, v in cached.items() if k not in ('id', 'liked', 'disliked')},
+                 'available': True}
+            self.queue.tracks[index] = t
+        elif t.get('offlineOnly'):
+            raise LocalFileUnavailable('Скачанный аудиофайл отсутствует.')
+        elif not self.demo and not local_id(t.get('id')):
+            t.pop('downloaded', None)
             await self.music.ratings([t])
             self.require_operation(epoch)
         await self.check_content(t)
@@ -391,7 +472,10 @@ class App:
             raise ValueError('Этот трек недоступен для воспроизведения.')
         if self.output == 'station' and not self.demo and self.connection != 'connected':
             raise ValueError('Сначала подключи Станцию в меню устройств.')
-        url = await self.stream(t['id']) if self.output == 'local' and not self.demo else None
+        from_disk = bool(cached or local_id(t['id']))
+        url = None
+        if self.output == 'local' and not self.demo:
+            url = await (self.local_media.audio(t['id']) if from_disk else self.stream(t['id']))
         self.require_operation(epoch)
         self.expected = track_key(t['id'])
         self.station_local_ended = False
@@ -399,7 +483,7 @@ class App:
         self.starting_until = time.monotonic() + 12
         station_state = None
         if self.output == 'station' and not self.demo:
-            if local_id(t['id']):
+            if from_disk:
                 url_ = await self.local_media.audio(t['id'], self.station.device['host'])
                 station_state = await self.station.play_local(t, url_, position, paused)
             else:
@@ -420,7 +504,7 @@ class App:
                                   'duration': float(p.get('duration') or t['duration']), 'transitioning': False})
         if url:
             emit('local', {'action': 'load', 'url': url, 'track': t, 'position': position, 'paused': paused,
-                           'generation': self.generation, 'volume': 1 if self.sync_volume else self.playback['volume']})
+                           'localAsset': url.startswith(self.local_media.loopback + '/'), 'generation': self.generation, 'volume': 1 if self.sync_volume else self.playback['volume']})
         self.publish(True)
         if self.radio and not self.demo:
             self.spawn(self.radio_feedback('trackStarted', t, radio=dict(self.radio)))
@@ -442,15 +526,21 @@ class App:
                     await self.station.command({'command': 'next' if direction > 0 else 'prev'})
                     return
                 current = self.queue.current
+                next_index = self.queue.next_index(direction, automatic)
+                next_cached = next_index is not None and self.downloads.has(self.queue.tracks[next_index]['id'])
                 if self.radio and current and direction > 0 and not self.demo:
-                    await self.radio_feedback('trackFinished' if automatic else 'skip', current,
+                    feedback = self.radio_feedback('trackFinished' if automatic else 'skip', current,
                         radio=dict(self.radio), played=self.current_position() if self.output == 'station' else self.total_played)
+                    if next_cached:
+                        self.spawn(feedback)
+                    else:
+                        await feedback
                 self.require_operation(epoch)
                 # A finite queue ends; a radio queue must ask for more, including when
                 # its entire remaining tail is blocked by the local explicit filter.
                 refills = 0
                 refill_limit = search_limit(self.block_explicit)
-                if self.radio and direction > 0 and self.queue.index >= len(self.queue.tracks) - 2:
+                if self.radio and direction > 0 and not next_cached and self.queue.index >= len(self.queue.tracks) - 2:
                     await self.topup_radio(max_batches=1)
                     self.require_operation(epoch)
                     refills += 1
@@ -547,7 +637,8 @@ class App:
             else:
                 self.playback['playing'] = action == 'play'
         elif self.output == 'station':
-            if action == 'play' and self.queue.owned and self.queue.current and local_id(self.queue.current['id']):
+            if (action == 'play' and self.queue.owned and self.queue.current
+                    and (local_id(self.queue.current['id']) or self.queue.current.get('downloaded'))):
                 return await self.start_track(self.queue.index, self.current_position())
             payload = {'play': {'command': 'play'}, 'pause': {'command': 'stop'},
                        'seek': {'command': 'rewind', 'position': value},
@@ -693,6 +784,50 @@ class App:
         if method == "powerStatus":
             return {"saving": await asyncio.to_thread(saving_status)}
         epoch = self.operation_epoch
+        if method == 'setAudioQuality':
+            self.downloads.set_quality(p.get('quality'))
+            self.publish()
+            return self.snapshot()
+        if method == 'downloadSummary':
+            return self.downloads.summary()
+        if method == 'downloadBrowse':
+            return self.downloads.browse(p.get('kind', 'tracks'), max(0, int(p.get('offset', 0))),
+                                         max(1, min(200, int(p.get('limit', 100)))))
+        if method in ('downloadStart', 'downloadStatus', 'downloadDetail', 'downloadRetry', 'downloadRemove', 'downloadPlay'):
+            kind = p.get('kind', 'track')
+            id_ = track_key(p.get('id')) if kind == 'track' else p.get('id')
+            owner = p.get('owner') or (self.profile or {}).get('uid')
+            key = None if method == 'downloadPlay' and kind == 'tracks' else target_key(kind, id_, owner)
+            if method == 'downloadStart':
+                return await self.enqueue_download(key)
+            if method == 'downloadStatus':
+                return self.downloads.status(key)
+            if method == 'downloadDetail':
+                return self.downloads.detail(key)
+            if method == 'downloadRetry':
+                self.require_music()
+                if self.demo or not self.profile:
+                    raise ValueError('Сначала войди в Яндекс Музыку.')
+                result = self.downloads.retry(key, str(self.profile['uid']))
+                self.start_downloads()
+                return result
+            if method == 'downloadRemove':
+                return self.downloads.remove(key)
+            if self.demo:
+                raise ValueError('Выйди из режима знакомства, чтобы слушать скачанное.')
+            if kind == 'track':
+                cached = self.downloads.cached(id_)
+                tracks = [dict(cached, offlineOnly=True)] if cached else []
+                source = 'Скачанное'
+            else:
+                detail = self.downloads.detail(key) if key else None
+                tracks = self.downloads.playable(key)
+                source = detail['title'] if detail else 'Скачанное'
+            if not tracks:
+                raise ValueError('Здесь пока нет скачанных треков.')
+            if self.output == 'station' and self.connection != 'connected':
+                await self.rpc('output', {'output': 'local', 'transfer': False})
+            return await self.play_tracks(tracks, int(p.get('index', 0)), source, p.get('shuffle') is True)
         if method == 'localSummary': return self.local_library.summary()
         if method == 'localBrowse':
             if p.get('kind') == 'playlists': return {'cards': self.local_library.playlists(), 'tracks': []}
@@ -745,6 +880,7 @@ class App:
             self.publish(True)
             return True
         if method == 'prepareShutdown':
+            await self.stop_downloads()
             self.restore_device_volume()
             return True
         if method == 'setVolumeSync':
@@ -774,7 +910,8 @@ class App:
             self.require_operation(epoch)
             if self.connection != 'connected' or self.output != 'station' or not self.playback.get('track') or str(self.playback['track']['id']) != id_:
                 raise ActionSuperseded('Трек Станции изменился.')
-            return {'url': url, **({'local': True} if local_id(id_) else {})}
+            local = local_id(id_) or url.startswith(self.local_media.loopback + '/')
+            return {'url': url, **({'local': True} if local else {})}
         if method == 'snapshot':
             return self.snapshot()
         if method == 'boot':
@@ -828,6 +965,7 @@ class App:
                     await self.control('pause')
             return self.snapshot()
         if method == 'demo':
+            await self.stop_downloads()
             self.restore_device_volume()
             self.operation_epoch += 1
             if self.station:
@@ -845,6 +983,7 @@ class App:
             self.publish()
             return self.snapshot()
         if method == 'logout':
+            await self.stop_downloads()
             self.restore_device_volume()
             self.operation_epoch += 1
             emit('local', {'action': 'pause'})
@@ -907,7 +1046,8 @@ class App:
                 raise ValueError('Неизвестное устройство.')
             if target == self.output:
                 return self.snapshot()
-            if self.output == 'station' and target == 'local' and self.playback['track'] and not self.queue.owned and not self.demo:
+            if (p.get('transfer', True) and self.output == 'station' and target == 'local'
+                    and self.playback['track'] and not self.queue.owned and not self.demo):
                 self.require_music()
                 values = await self.music.client.tracks(self.playback['track']['id'])
                 if values:
@@ -982,20 +1122,8 @@ class App:
                 tracks = first['tracks']
             if len(tracks) > 5000 or any(not re_valid_track(t, self.demo) for t in tracks):
                 raise ValueError('Некорректный список треков.')
-            async with self.lock:
-                self.require_operation(epoch)
-                old = copy.deepcopy(self.queue)
-                old_radio = self.radio
-                self.radio = None
-                try:
-                    self.queue.replace(tracks, int(p.get('index', 0)), str(p.get('source', 'Очередь Лад'))[:200])
-                    await self.start_track(self.queue.index)
-                except Exception:
-                    if self.operation_epoch == epoch:
-                        self.queue, self.radio = old, old_radio
-                        self.publish()
-                    raise
-            return self.snapshot()
+            self.require_operation(epoch)
+            return await self.play_tracks(tracks, int(p.get('index', 0)), str(p.get('source', 'Очередь Лад'))[:200])
         if method == 'queue':
             async with self.lock:
                 action = p['action']
@@ -1226,6 +1354,7 @@ class App:
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await self.local_media.close()
+        self.downloads.close()
         await self.local_library.close()
         await self.session.close()
 
@@ -1236,7 +1365,6 @@ def demo_cards():
 
 
 def re_valid_track(t, demo=False):
-    import re
     return isinstance(t, dict) and bool(re.fullmatch(r'(?:\d+(:\d+)?|local-track-[a-f0-9]{32})' if not demo else r'demo-\d+', str(t.get('id', '')))) and isinstance(t.get('duration'), (int, float)) and math.isfinite(t['duration'])
 
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.lad.music
 
+import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
@@ -480,12 +481,15 @@ class YandexApi(
         return Lyrics()
     }
 
-    suspend fun stream(id: String): String {
+    suspend fun stream(id: String, quality: DownloadQuality = DownloadQuality.HIGH): String {
         val info =
             arr("/tracks/${encode(id)}/download-info")
                 .objects()
-                .filter { it.text("codec") == "mp3" }
-                .maxByOrNull { it.optInt("bitrateInKbps") }
+                .filter { it.text("codec") == "mp3" && !it.optBoolean("preview") }
+                .minWithOrNull(compareBy(
+                    { kotlin.math.abs(it.optInt("bitrateInKbps") - quality.bitrate) },
+                    { it.optInt("bitrateInKbps") > quality.bitrate },
+                ))
                 ?: throw ApiError(404, "Аудиофайл недоступен. Проверь подписку Яндекс Плюс.")
         val metadata = info.text("downloadInfoUrl").replace("http://", "https://")
         require(metadata.startsWith("https://"))
@@ -501,6 +505,18 @@ class YandexApi(
                 .digest(("XGRlBW9FXlekgbPrRHuSiA" + path.drop(1) + tag("s")).toByteArray())
                 .joinToString("") { "%02x".format(it) }
         return "https://$host/get-mp3/$sign/${tag("ts")}$path"
+    }
+
+    internal suspend fun downloadAudio(id: String, destination: File, quality: DownloadQuality) = withContext(Dispatchers.IO) {
+        val response = http.newCall(Request.Builder().url(stream(id, quality)).build()).execute()
+        response.use {
+            val body = it.body ?: throw IOException("Яндекс не вернул аудиофайл")
+            if (it.code != 200 || !it.request.url.isHttps)
+                throw IOException("Яндекс не вернул полный аудиофайл")
+            val copied = destination.outputStream().use { target -> body.byteStream().use { source -> source.copyTo(target) } }
+            if (copied <= 0 || (body.contentLength() >= 0 && body.contentLength() != copied))
+                throw IOException("Скачан неполный аудиофайл")
+        }
     }
 
     private suspend fun quasar(path: String): JSONObject {

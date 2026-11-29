@@ -17,6 +17,7 @@
 
 - **Локальная музыка.** Добавь папку с файлами и вложенными альбомами. Теги, обложки, тексты LRC, любимые треки и плейлисты доступны без аккаунта Яндекса. Библиотека у каждого устройства своя.
 - **Моя волна.** Постоянная обложка, две строки текста и паутина, реагирующая на локальную музыку. Характер рекомендаций, настроение и язык загружаются из Яндекса.
+- **Скачанное.** На macOS, Windows и Android скачивай треки, альбомы и плейлисты. Офлайн-коллекция открывается из настроек, рядом видно, сколько места она занимает.
 - **Музыка и коллекция.** Поиск треков, альбомов и исполнителей, свои и понравившиеся плейлисты, любимые треки и альбомы, Моя волна.
 - **Устройство или Станция.** Локальное воспроизведение и передача на Яндекс Станцию с сохранением позиции. Для управления колонкой устройства должны находиться в одной локальной сети. Bluetooth не требуется.
 - **Очередь под контролем.** Играть следующим, добавить в конец, изменить порядок. Эти действия доступны и для целого альбома или плейлиста.
@@ -54,12 +55,12 @@
 
 | Платформа | Требования | Скачать |
 | --- | --- | --- |
-| macOS | macOS 13+, Apple Silicon | [Приложение в ZIP](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-macOS-arm64-0.7.2.zip) |
-| Windows | Windows 10/11, x64 | [Установщик](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-Windows-Setup-0.7.2-x64.exe) · [Portable ZIP](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-Windows-Portable-0.7.2-x64.zip) |
-| Android | Android 8.0+ | [APK](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-Android-0.7.2.apk) |
-| Android TV / YaOS | Android 9+, ARMv7 | [TV APK](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-TV-0.7.2-armv7.apk) |
+| macOS | macOS 13+, Apple Silicon | [Приложение в ZIP](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-macOS-arm64-0.7.3.zip) |
+| Windows | Windows 10/11, x64 | [Установщик](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-Windows-Setup-0.7.3-x64.exe) · [Portable ZIP](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-Windows-Portable-0.7.3-x64.zip) |
+| Android | Android 8.0+ | [APK](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-Android-0.7.3.apk) |
+| Android TV / YaOS | Android 9+, ARMv7 | [TV APK](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-TV-0.7.3-armv7.apk) |
 
-[Исходный код](https://github.com/KiriDey0/Lad/releases/download/v0.7.2/Lad-Source-v0.7.2.zip) · [SHA256SUMS](https://github.com/KiriDey0/Lad/releases/latest/download/SHA256SUMS)
+[Исходный код](https://github.com/KiriDey0/Lad/releases/download/v0.7.3/Lad-Source-v0.7.2.zip) · [SHA256SUMS](https://github.com/KiriDey0/Lad/releases/latest/download/SHA256SUMS)
 
 Инструкции по установке, входу и подключению колонки — в [руководстве](docs/installation.md). Для доступа к каталогу и воспроизведению нужна учётная запись Яндекса с соответствующим доступом к Яндекс Музыке; приложение не заменяет подписку Яндекс Плюс.
 

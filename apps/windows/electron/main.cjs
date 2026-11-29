@@ -65,13 +65,23 @@ function buildTray() {
   tray.on("click", showWindow);
 }
 let counter = 0;
+let resolveBackendStarted;
+const backendStarted = new Promise((resolve) => {
+  resolveBackendStarted = resolve;
+});
 let resolveBackendReady;
 const backendReady = new Promise((resolve) => {
   resolveBackendReady = resolve;
 });
 const pending = new Map();
 const root = path.resolve(__dirname, "..");
+const offlineMethods = new Set([
+  "setAudioQuality", "downloadSummary", "downloadBrowse", "downloadStatus",
+  "downloadDetail", "downloadRemove", "downloadPlay",
+]);
 const allowed = new Set([
+  ...offlineMethods,
+  "downloadStart", "downloadRetry",
   "snapshot",
   "setContentFilter",
   "setVolumeSync",
@@ -257,6 +267,7 @@ function startBackend() {
       return;
     }
     if (msg.event === "ready") {
+      resolveBackendStarted();
       try {
         await rpc("boot", { credentials: secrets, saved: queueState });
       } catch (e) {
@@ -269,7 +280,7 @@ function startBackend() {
     if (msg.event === "state") {
       lastState = msg.data;
     }
-    if(msg.event === "local" && msg.data.action === "load" && msg.data.track?.source !== "local") {
+    if(msg.event === "local" && msg.data.action === "load" && !msg.data.localAsset && msg.data.track?.source !== "local") {
       msg.data.url = waveStreams.add(msg.data.url);
     }
     send(msg.event, msg.data);
@@ -277,11 +288,13 @@ function startBackend() {
   // Never forward network responses, credentials, or Python stderr into the renderer or a log file.
   child.stderr.on("data", () => {});
   child.on("error", () => {
+    resolveBackendStarted();
     resolveBackendReady();
     send("notice", { message: "Не удалось запустить музыкальный сервис. Проверь сборку приложения." });
   });
   child.on("exit", () => {
     if (child === backend) child = null;
+    resolveBackendStarted();
     resolveBackendReady();
     for (const item of pending.values()) {
       clearTimeout(item.timer);
@@ -568,7 +581,7 @@ if (primaryInstance) app.whenReady().then(() => {
   ipcMain.handle("orbit:rpc", async (event, method, params) => {
     if (event.sender !== window.webContents || !allowed.has(method))
       throw new Error("Недоступное действие.");
-    await backendReady;
+    await (offlineMethods.has(method) ? backendStarted : backendReady);
     const result = await rpc(method, params);
     return method === "waveStream" && !result.local ? {url: waveStreams.add(result.url)} : result;
   });

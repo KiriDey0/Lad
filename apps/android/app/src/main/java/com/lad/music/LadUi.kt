@@ -1304,7 +1304,10 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                             if (s.profile == null && tab != 2 && tab != 3 && detail?.isLocal != true)
                                 LoginView(engine, auth, ::browser, clipboard, bottom) { tab = 2; collectionSource = "local" }
                             else if (tab == 3 && detail == null && !likedPage)
-                                SettingsView(s, engine, Modifier.weight(1f), bottom, restartInterface)
+                                SettingsView(s, engine, Modifier.weight(1f), bottom, restartInterface) {
+                                    tab = 2
+                                    collectionSection = "downloads"
+                                }
                             else if (orbit && releasesPage && detail == null) {
                                 LazyColumn(
                                     Modifier.weight(1f).fillMaxWidth(),
@@ -1326,10 +1329,18 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                                     }
                                 }
                             }
+                            else if (tab == 2 && collectionSection == "downloads" && detail == null) {
+                                DownloadsView(engine, bottom, Modifier.weight(1f))
+                            }
                             else if (orbit && tab == 2 && collectionSection == "dislikes" && detail == null) {
                                 OrbitDislikes(s, engine, Modifier.weight(1f), bottom)
                             }
                             else if (tab == 2 && detail == null && !likedPage) {
+                                if (collectionSection == null) {
+                                    Action("Скачанное", Icons.Outlined.Download, tonal = true, modifier = Modifier.fillMaxWidth()) {
+                                        collectionSection = "downloads"
+                                    }
+                                }
                                 CollectionSources(collectionSource,{collectionSource=it;collectionSection=null},engine)
                                 if(collectionSection=="folders") LocalFoldersView(engine,localFolders,bottom,::open,Modifier.weight(1f))
                                 else CollectionView(
@@ -1903,6 +1914,12 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                         Pane("Действия с треком", s.settings, { trackMenu = null }) {
                             MenuSummary(t.cover, t.title, t.artist)
                             MenuItem("Добавить в плейлист на устройстве",Icons.Outlined.PlaylistAdd) {trackMenu=null;localPlaylistTitle="";localPlaylistTrack=t}
+                            if (!t.isLocal && !s.demo && uid != null && t.available) {
+                                MenuItem("Скачать трек", Icons.Outlined.Download) {
+                                    trackMenu = null
+                                    run { engine.trackDownloads.save(t, engine.api, s.settings.downloadQuality) }
+                                }
+                            }
                             val blocked = !t.available || (s.settings.blockExplicit && t.explicit)
                             MenuPlaybackActions(
                                 !blocked,
@@ -1945,7 +1962,7 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                                 val rated = s.track?.takeIf { it.id == t.id } ?: t
                                 MenuItem(
                                     if (rated.disliked) "Снять дизлайк" else "Не нравится",
-                                    Icons.Outlined.HeartBroken,
+                                    DislikeIcon,
                                 ) {
                                     trackMenu = null
                                     run { engine.dislike(rated, !rated.disliked); refresh++ }
@@ -2005,6 +2022,16 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                                 if (c.type == "album") "Альбом"
                                 else if (c.type == "playlist") "Плейлист" else "Исполнитель",
                             )
+                            if (!c.isLocal && !s.demo && uid != null && c.type in setOf("album", "playlist")) {
+                                MenuItem(if (c.type == "album") "Скачать альбом" else "Скачать плейлист", Icons.Outlined.Download) {
+                                    cardMenu = null
+                                    run {
+                                        val tracks = engine.collection(c).tracks
+                                        val count = engine.trackDownloads.saveCollection(c, tracks, engine.api, s.settings.downloadQuality)
+                                        engine.notice("Скачано $count из ${tracks.size} треков")
+                                    }
+                                }
+                            }
                             if (c.type != "artist") {
                                 MenuPlaybackActions(
                                     play = {

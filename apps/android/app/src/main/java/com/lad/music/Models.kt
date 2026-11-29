@@ -199,6 +199,10 @@ data class Device(
     val metadataStatus: String = "unavailable",
 )
 
+enum class DownloadQuality(val label: String, val bitrate: Int) {
+    LOW("Низкое", 64), MEDIUM("Среднее", 192), HIGH("Высокое", 320),
+}
+
 data class Settings(
     val oled: Boolean = false,
     val glass: Boolean = true,
@@ -207,7 +211,7 @@ data class Settings(
     val scale: Float = 1f,
     val blockExplicit: Boolean = false,
     val lyricOffsetMs: Long = 0,
-    val syncVolume: Boolean = false,
+    val syncVolume: Boolean = true,
     val waveIntensity: Float = 100f,
     val waveSmoothing: Float = 50f,
     val lockScreen: LockScreenSettings = LockScreenSettings(),
@@ -216,6 +220,7 @@ data class Settings(
     val audioPreampDb: Float = -1f,
     val classicDesign: Boolean = false,
     val audioBands: List<Float> = listOf(2.5f, 2f, 1f, 0f, -.5f, 0f, .5f, 1f, 1f, .5f),
+    val downloadQuality: DownloadQuality = DownloadQuality.HIGH,
 )
 
 data class MusicState(
