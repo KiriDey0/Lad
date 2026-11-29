@@ -79,8 +79,10 @@ class Storage(private val context: Context) {
             prefs.getBoolean("classicDesign", false),
             runCatching { JSONArray(prefs.getString("audioBands", "") ?: "").let { (0 until it.length()).map { n -> it.optDouble(n, 0.0).toFloat() } }.takeIf { it.size == 10 } }.getOrNull()
                 ?: Settings().audioBands,
-            DownloadQuality.entries.firstOrNull { it.name == prefs.getString("downloadQuality", null) }
-                ?: DownloadQuality.HIGH,
+            when (prefs.getString("downloadQuality", null)) {
+                "LOW", "MEDIUM" -> DownloadQuality.LOW
+                else -> DownloadQuality.HIGH
+            },
         )
 
     fun settings(s: Settings) {

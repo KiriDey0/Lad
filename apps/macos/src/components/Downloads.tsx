@@ -5,7 +5,7 @@ import { bridge } from "../bridge";
 import type { Card, Track } from "../types";
 import { Art, Button, IconButton } from "./ui";
 
-type Quality = "low" | "medium" | "high";
+type Quality = "low" | "high";
 type Kind = "tracks" | "albums" | "playlists";
 type DownloadCard = Card & { downloadedCount: number; total: number };
 type DownloadTrack = Track & { downloaded?: boolean; bytes?: number };
@@ -63,7 +63,7 @@ export function DownloadSettings({ onOpen }: { onOpen: () => void }) {
             setSaving(false);
           }
         }}>
-        <option value="low">Низкое</option><option value="medium">Среднее</option><option value="high">Высокое · до 320 кбит/с</option>
+        <option value="low">Низкое</option><option value="high">Высокое · до 320 кбит/с</option>
       </select>
     </div>
     {error && <p role="alert">{error}</p>}

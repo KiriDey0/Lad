@@ -200,7 +200,7 @@ data class Device(
 )
 
 enum class DownloadQuality(val label: String, val bitrate: Int) {
-    LOW("Низкое", 64), MEDIUM("Среднее", 192), HIGH("Высокое", 320),
+    LOW("Низкое", 64), HIGH("Высокое", 320),
 }
 
 data class Settings(

@@ -25,7 +25,7 @@ from core import track_key
 from local_library import LocalFileUnavailable
 
 
-QUALITY = {'low': (64, 'aac'), 'medium': (192, 'aac'), 'high': (320, 'mp3')}
+QUALITY = {'low': (64, 'aac'), 'high': (320, 'mp3')}
 CODECS = {'mp3': 'mp3', 'aac': 'aac', 'he-aac': 'aac', 'heaac': 'aac', 'aac-he': 'aac'}
 
 
@@ -89,6 +89,8 @@ class Downloads:
             CREATE INDEX IF NOT EXISTS members_track ON members(track);
         """)
         with self.db:
+            self.db.execute("UPDATE settings SET value='low' WHERE key='quality' AND value='medium'")
+            self.db.execute("UPDATE tracks SET quality='low' WHERE quality='medium'")
             for row in self.db.execute('SELECT id,file,bytes FROM tracks WHERE file IS NOT NULL').fetchall():
                 if not self._present(row):
                     self.db.execute("UPDATE tracks SET file=NULL, error='Аудиофайл отсутствует.' WHERE id=?", (row['id'],))

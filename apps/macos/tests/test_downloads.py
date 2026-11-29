@@ -20,8 +20,8 @@ def song(id_):
 def test_quality_selection():
     variants = [SimpleNamespace(codec=codec, bitrate_in_kbps=rate)
                 for codec, rate in [('aac', 64), ('mp3', 128), ('aac', 192), ('mp3', 320)]]
-    assert [select_audio(variants, q).bitrate_in_kbps for q in ('low', 'medium', 'high')] == [64, 192, 320]
-    assert select_audio([variants[1], variants[-1]], 'medium') is variants[1]
+    assert [select_audio(variants, q).bitrate_in_kbps for q in ('low', 'high')] == [64, 320]
+    assert select_audio([variants[1], variants[-1]], 'low') is variants[1]
     preview = SimpleNamespace(codec='mp3', bitrate_in_kbps=320, preview=True)
     assert select_audio([preview, variants[1]], 'high') is variants[1]
 
@@ -63,7 +63,7 @@ async def test_downloaded_collection_restarts_offline_and_wave_uses_disk(tmp_pat
     events = []
     monkeypatch.setattr(module, 'emit', lambda event, data: events.append((event, data)))
     app = App()
-    app.downloads.set_quality('medium')
+    app.downloads.set_quality('low')
     app.downloads.enqueue('album::12', {'title': 'Альбом', 'tracks': [song(2), song(1)]}, '7')
     app.downloads.enqueue('playlist:7:13', {'title': 'Плейлист', 'tracks': [song(1), song(2), song(1)]}, '7')
 
@@ -75,7 +75,7 @@ async def test_downloaded_collection_restarts_offline_and_wave_uses_disk(tmp_pat
 
     cdn = Cdn()
     await app.downloads.run('7', resolve, cdn)
-    assert resolved == [('2', 'medium'), ('1', 'medium')]
+    assert resolved == [('2', 'low'), ('1', 'low')]
     assert len(cdn.calls) == 2
     app.downloads.close()
     await app.local_library.close()
@@ -83,7 +83,7 @@ async def test_downloaded_collection_restarts_offline_and_wave_uses_disk(tmp_pat
     app = App()
     await app.setup()
     try:
-        assert (await app.rpc('snapshot', {}))['audioQuality'] == 'medium'
+        assert (await app.rpc('snapshot', {}))['audioQuality'] == 'low'
         assert (await app.rpc('downloadSummary', {}))['total'] == 2
         album = await app.rpc('downloadPlay', {'kind': 'album', 'id': '12'})
         assert album['queue']['source'] == 'Альбом'
