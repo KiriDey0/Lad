@@ -1330,7 +1330,7 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                                 }
                             }
                             else if (tab == 2 && collectionSection == "downloads" && detail == null) {
-                                DownloadsView(engine, bottom, Modifier.weight(1f))
+                                DownloadsView(engine, s.profile?.uid, bottom, Modifier.weight(1f))
                             }
                             else if (orbit && tab == 2 && collectionSection == "dislikes" && detail == null) {
                                 OrbitDislikes(s, engine, Modifier.weight(1f), bottom)

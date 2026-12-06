@@ -52,7 +52,7 @@ internal fun DownloadSettings(state: MusicState, engine: MusicEngine, open: () -
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-internal fun DownloadsView(engine: MusicEngine, bottom: Dp, modifier: Modifier) {
+internal fun DownloadsView(engine: MusicEngine, uid: String?, bottom: Dp, modifier: Modifier) {
     val catalog = downloadCatalog(engine)
     val p = LocalPalette.current
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -72,7 +72,6 @@ internal fun DownloadsView(engine: MusicEngine, bottom: Dp, modifier: Modifier) 
     Column(modifier.fillMaxWidth()) {
         if (catalog.pendingCount > 0) Label("В очереди загрузок — ${catalog.pendingCount}", 13, p.muted)
         catalog.lastError?.let { Label(it, 13, p.muted) }
-        val uid = engine.state.value.profile?.uid
         if (catalog.failedCount > 0 && uid != null) {
             Action("Повторить загрузки (${catalog.failedCount})", Icons.Outlined.Refresh, tonal = true) {
                 engine.task { engine.trackDownloads.retryFailed(uid) }
