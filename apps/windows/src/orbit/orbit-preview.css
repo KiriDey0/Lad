@@ -95,7 +95,7 @@ body {
   min-height: 46px;
   justify-content: flex-start;
   padding: 10px 14px;
-  border-radius: 16px;
+  border-radius: 999px;
   font-size: 14px;
   gap: 12px;
 }

@@ -1917,7 +1917,10 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                             if (!t.isLocal && !s.demo && uid != null && t.available) {
                                 MenuItem("Скачать трек", Icons.Outlined.Download) {
                                     trackMenu = null
-                                    run { engine.trackDownloads.save(t, engine.api, s.settings.downloadQuality) }
+                                    run {
+                                        val pending = engine.trackDownloads.save(t, uid, s.settings.downloadQuality)
+                                        engine.notice(if (pending) "Трек в очереди загрузок" else "Трек уже скачан")
+                                    }
                                 }
                             }
                             val blocked = !t.available || (s.settings.blockExplicit && t.explicit)
@@ -2027,8 +2030,8 @@ fun LadApp(engine: MusicEngine, restartInterface: () -> Unit) {
                                     cardMenu = null
                                     run {
                                         val tracks = engine.collection(c).tracks
-                                        val count = engine.trackDownloads.saveCollection(c, tracks, engine.api, s.settings.downloadQuality)
-                                        engine.notice("Скачано $count из ${tracks.size} треков")
+                                        val count = engine.trackDownloads.saveCollection(c, tracks, uid, s.settings.downloadQuality)
+                                        engine.notice(if (count > 0) "В очереди загрузок — $count" else "Все доступные треки уже скачаны")
                                     }
                                 }
                             }

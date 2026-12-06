@@ -170,3 +170,18 @@ test('wave can draw above the hero boundary without shrinking cover or simulatio
   expect(geometry.height).toBeGreaterThanOrEqual(770);
   await page.screenshot({ path: '/tmp/lad-wave-bleed.png' });
 });
+
+test('playback events update the scrubber without replacing the visible queue', async () => {
+  await fillQueue(12, 4);
+  if (!(await page.locator('.queue-panel').count())) {
+    await page.getByRole('button', { name: 'Показать очередь', exact: true }).click();
+  }
+  const state = await snapshot();
+  const playback = { ...state.playback, position: 42, positionAt: Date.now(), playing: false };
+  await app.evaluate(({ BrowserWindow }, data) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('orbit:event', { event: 'playback', data });
+  }, playback);
+  await expect(page.getByRole('slider', { name: 'Позиция трека' })).toHaveValue('42');
+  await expect(page.locator('.queue-scroll > .queue-row')).toHaveCount(12);
+  await expect(page.locator('.queue-current .queue-track strong')).toHaveText('Трек 4');
+});

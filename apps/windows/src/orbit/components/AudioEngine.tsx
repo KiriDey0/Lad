@@ -64,7 +64,7 @@ export function AudioEngine({
     const error = () => {
       if (audio.getAttribute("src"))
         void bridge
-          .rpc("localError", { generation: generation.current })
+          .rpc("localError", { generation: generation.current, code: audio.error?.code })
           .catch(() => {});
     };
     audio.addEventListener("loadedmetadata", loaded);
@@ -75,6 +75,7 @@ export function AudioEngine({
     audio.addEventListener("pause", report);
     audio.addEventListener("waiting", report);
     audio.addEventListener("playing", report);
+    audio.addEventListener("canplay", report);
     audio.addEventListener("seeked", report);
     audio.addEventListener("ended", ended);
     audio.addEventListener("error", error);
@@ -117,6 +118,7 @@ export function AudioEngine({
         ["pause", report],
         ["waiting", report],
         ["playing", report],
+        ["canplay", report],
         ["seeked", report],
         ["ended", ended],
         ["error", error],

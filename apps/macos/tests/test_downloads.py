@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 import app as module
 from app import App
 from downloads import AudioVariant, select_audio
+from test_wave import model
 
 
 def song(id_):
@@ -99,19 +100,26 @@ async def test_downloaded_collection_restarts_offline_and_wave_uses_disk(tmp_pat
         assert state['playback']['track']['downloaded']
         assert state['playback']['track']['id'] == '1:12'
 
+        refilling = asyncio.Event()
+        release_refill = asyncio.Event()
+
         class MusicClient:
             async def tracks_download_info(self, *_):
                 pytest.fail('cache hit reached Yandex for audio')
 
-        async def radio_batch(_):
-            return [song(2), song(1)]
+            async def rotor_station_info(self, _):
+                return [SimpleNamespace(settings2=None, station=SimpleNamespace(restrictions2=None))]
 
-        async def feedback(*_args, **_kwargs):
-            pass
+            async def rotor_session_new(self, _seeds, **_):
+                return SimpleNamespace(sequence=[SimpleNamespace(track=model(i)) for i in (2, 1)],
+                                       batch_id='batch', radio_session_id='session')
+
+            async def rotor_session_tracks(self, _session, **_):
+                refilling.set()
+                await release_refill.wait()
+                return SimpleNamespace(sequence=[], batch_id='empty')
 
         app.music.client = MusicClient()
-        app.radio_batch = radio_batch
-        app.radio_feedback = feedback
         state = await app.rpc('wave', {})
         assert state['playback']['track']['downloaded']
         payload = next(data for name, data in reversed(events) if name == 'local' and data['action'] == 'load')
@@ -120,11 +128,11 @@ async def test_downloaded_collection_restarts_offline_and_wave_uses_disk(tmp_pat
             assert response.status == 206
             assert await response.read() == cdn.audio[:16]
 
-        async def no_refill(**_):
-            pytest.fail('Волна не должна блокировать готовый трек сетевой подкачкой')
-
-        app.topup_radio = no_refill
-        await app.rpc('control', {'action': 'next'})
+        await asyncio.wait_for(refilling.wait(), 1)
+        try:
+            await asyncio.wait_for(app.rpc('control', {'action': 'next'}), 1)
+        finally:
+            release_refill.set()
         assert app.playback['track']['id'] == '1'
         assert app.playback['track']['downloaded']
 

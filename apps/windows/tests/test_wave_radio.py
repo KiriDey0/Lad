@@ -2,114 +2,114 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace as Model
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
-from wave_radio import fetch_batch, send_feedback
-from yandex_music.exceptions import BadRequestError, UnauthorizedError
+from test_wave import model
+from wave_radio import STATION, WAVE_AHEAD, WaveRadio, wave_seeds
+from yandex_music.exceptions import UnauthorizedError
 
 
-def batch(ids, session=None, **kwargs):
-    return Model(sequence=[Model(track=Model(id=str(i))) for i in ids],
-                 radio_session_id=session, batch_id='batch-' + str(ids), **kwargs)
+def batch(ids, session=None, batch_id='batch', **kwargs):
+    return Model(sequence=[Model(track=model(i)) for i in ids],
+                 radio_session_id=session, batch_id=batch_id, **kwargs)
 
 
 @pytest.mark.asyncio
-async def test_filtered_session_sends_false_and_all_seen_ids_then_session_feedback():
+async def test_reserve_keeps_preview_at_four_and_uses_same_session():
     calls = []
-    async def new(seed, **kw):
-        calls.append(('new', seed, kw))
-        return batch([1, 2], 'session')
-    async def tracks(session, **kw):
-        calls.append(('tracks', session, kw))
-        return batch([3])
-    async def feedback(session, event, **kw):
-        calls.append(('feedback', session, event, kw))
-    client = Model(rotor_session_new=new, rotor_session_tracks=tracks, rotor_session_feedback=feedback)
-    context = {'id': 'user:onyourwave'}
-    first = await fetch_batch(client, context, 'old', True)
-    await fetch_batch(client, context, '2', True)
-    # An earlier batch must still be reported to its own session after a top-up.
-    context['batch'] = first.batch_id
-    await send_feedback(client, context, 'skip', '2', 0)
-    assert calls[0] == ('new', ['user:onyourwave'], {'queue': ['old'], 'allow_explicit': False,
-                                               'include_tracks_in_response': True})
-    assert calls[1] == ('tracks', 'session', {'queue': ['old', '1', '2']})
-    assert calls[2][1] == 'session'
-    assert calls[2][2].type == 'skip' and calls[2][2].total_played_seconds == 0
+
+    async def new(seeds, **kwargs):
+        calls.append(('new', seeds, kwargs))
+        return batch(range(1, 8), 'session', 'first')
+
+    async def next_tracks(session, **kwargs):
+        calls.append(('tracks', session, kwargs))
+        return batch([1, 2, 8, 9], batch_id='second')
+
+    async def feedback(session, event, **kwargs):
+        calls.append(('feedback', session, event, kwargs))
+
+    client = Model(rotor_session_new=new, rotor_session_tracks=next_tracks, rotor_session_feedback=feedback)
+    wave = WaveRadio(client, [STATION, 'settingDiversity:favorite'], [])
+    visible = await wave.fill(lambda: [], lambda: WAVE_AHEAD + 1, False, 4, lambda: True)
+    assert [t['id'] for t in visible] == ['1', '2', '3', '4', '5']
+    assert calls == [('new', [STATION, 'settingDiversity:favorite'],
+                      {'queue': [], 'allow_explicit': True, 'include_tracks_in_response': True})]
+
+    for _ in range(3):
+        wave.remember(visible.pop(0)['id'])
+        visible += await wave.fill(lambda: visible, lambda: 1, False, 1, lambda: True)
+        assert len(visible) == WAVE_AHEAD + 1
+    assert calls[1] == ('tracks', 'session', {'queue': list(map(str, range(1, 8)))})
+    assert [t['id'] for t in visible] == ['4', '5', '6', '7', '8']
+
+    wave.queue_feedback(visible[0]['_wave'], 'trackFinished', '4', 9.5)
+    assert await wave.flush_feedback()
+    _, session, event, meta = calls[-1]
+    assert session == 'session' and meta['batch_id'] == 'first'
+    assert event.type == 'trackFinished' and event.total_played_seconds == 9.5
 
 
 @pytest.mark.asyncio
-async def test_unsupported_session_consumes_attempt_before_legacy_fallback():
+async def test_recent_window_allows_track_after_fifty_new_plays():
+    async def new(*args, **kwargs):
+        assert len(kwargs['queue']) == 50 and '1' not in kwargs['queue']
+        return batch(['2:900', '1'], 'session')
+
+    wave = WaveRadio(Model(rotor_session_new=new), [STATION], [])
+    for id_ in range(1, 52):
+        wave.remember(str(id_))
+    assert wave.recent == list(map(str, range(2, 52)))
+    result = await wave.fill(lambda: [], lambda: 1, False, 1, lambda: True)
+    assert [track['id'] for track in result] == ['1']
+
+
+@pytest.mark.asyncio
+async def test_expired_session_is_recreated_with_same_seeds_and_recent_tracks():
     calls = []
-    async def new(*a, **kw):
-        calls.append('new')
-        raise BadRequestError('unsupported')
-    async def legacy(*a, **kw):
-        calls.append(('legacy', kw))
-        return batch([3])
-    client = Model(rotor_session_new=new, rotor_station_tracks=legacy)
-    context = {'id': 'user:onyourwave'}
-    assert await fetch_batch(client, context, '2', True) is None
-    assert calls == ['new']
-    assert (await fetch_batch(client, context, '2', True)).sequence[0].track.id == '3'
-    assert calls == ['new', ('legacy', {'queue': '2'})]
+
+    async def new(seeds, **kwargs):
+        calls.append((seeds, kwargs))
+        return batch([len(calls)], 'session-' + str(len(calls)))
+
+    async def expired(*args, **kwargs):
+        return batch([], unknown_session=True)
+
+    seeds = [STATION, 'settingDiversity:favorite']
+    wave = WaveRadio(Model(rotor_session_new=new, rotor_session_tracks=expired), seeds, [])
+    first, = await wave.fill(lambda: [], lambda: 1, False, 1, lambda: True)
+    wave.remember(first['id'])
+    new_track, = await wave.fill(lambda: [], lambda: 1, False, 2, lambda: True)
+    assert new_track['_wave'][0] == 'session-2'
+    assert calls[1][0] == seeds and calls[1][1]['queue'] == ['1']
 
 
 @pytest.mark.asyncio
-async def test_auth_error_is_not_hidden_by_fallback():
-    async def new(*a, **kw): raise UnauthorizedError('expired')
-    context = {'id': 'user:onyourwave'}
+async def test_auth_error_does_not_fall_back():
+    async def new(*args, **kwargs):
+        raise UnauthorizedError('expired')
+
+    wave = WaveRadio(Model(rotor_session_new=new), [STATION], [])
     with pytest.raises(UnauthorizedError):
-        await fetch_batch(Model(rotor_session_new=new), context, '', True)
-    assert not context['legacy']
+        await wave.fill(lambda: [], lambda: 1, False, 4, lambda: True)
 
 
 @pytest.mark.asyncio
-async def test_unfiltered_wave_keeps_original_endpoint_and_reenable_creates_safe_session():
-    calls = []
-    async def new(*a, **kw): calls.append(kw); return batch([1], 'safe')
-    async def legacy(*a, **kw): calls.append('legacy'); return batch([2])
-    client = Model(rotor_session_new=new, rotor_station_tracks=legacy)
-    context = {'id': 'user:onyourwave'}
-    await fetch_batch(client, context, '', True)
-    await fetch_batch(client, context, '', False)
-    await fetch_batch(client, context, '', True)
-    assert calls[1] == 'legacy' and calls[2]['allow_explicit'] is False
+async def test_favorite_and_preference_change_use_server_serialized_seeds():
+    async def info(*args):
+        return [Model(
+            settings2=Model(diversity='favorite', mood_energy='calm', language='russian'),
+            station=Model(restrictions2=Model(diversity=Model(possible_values=[
+                Model(value='favorite', serialized_seed='settingDiversity:favorite'),
+                Model(value='default', serialized_seed='station:defaults'),
+            ]))),
+        )]
 
-
-@pytest.mark.asyncio
-async def test_expired_session_is_recreated_with_seen_ids_and_filter():
-    calls = []
-    async def new(*a, **kw): calls.append(kw); return batch([1], 'safe')
-    async def tracks(*a, **kw): return batch([], unknown_session=True)
-    client = Model(rotor_session_new=new, rotor_session_tracks=tracks)
-    context = {'id': 'user:onyourwave'}
-    await fetch_batch(client, context, '', True)
-    assert await fetch_batch(client, context, '1', True) is None
-    await fetch_batch(client, context, '1', True)
-    assert calls[-1]['allow_explicit'] is False and calls[-1]['queue'] == ['1']
-
-
-@pytest.mark.asyncio
-async def test_saved_wave_preferences_are_carried_into_filtered_session():
-    calls=[]
-    async def info(*a):
-        settings=Model(diversity='favorite',mood_energy='calm',language='russian')
-        restrictions=Model(**{key:Model(possible_values=[Model(value=getattr(settings,key),serialized_seed=seed)])
-            for key,seed in [('diversity','settingDiversity:favorite'),('mood_energy','settingMoodEnergy:calm'),('language','settingLanguage:russian')]})
-        return [Model(settings2=settings,station=Model(restrictions2=restrictions))]
-    async def new(seeds,**kw):calls.append(seeds);return batch([1],'safe')
-    client=Model(rotor_station_info=info,rotor_session_new=new)
-    await fetch_batch(client,{'id':'user:onyourwave'},'',True)
-    assert calls==[['user:onyourwave','settingDiversity:favorite','settingMoodEnergy:calm','settingLanguage:russian']]
-
-
-@pytest.mark.asyncio
-async def test_missing_preference_seeds_preserves_legacy_wave():
-    calls=[]
-    async def info(*a):return [Model(settings2=Model(),station=Model(restrictions2=Model()))]
-    async def legacy(*a,**kw):calls.append('legacy');return batch([1])
-    client=Model(rotor_station_info=info,rotor_session_new=lambda:None,rotor_station_tracks=legacy)
-    await fetch_batch(client,{'id':'user:onyourwave'},'',True)
-    assert calls==['legacy']
+    client = Model(rotor_station_info=info)
+    seeds, mode = await wave_seeds(client)
+    assert mode == 'favorite'
+    assert seeds == [STATION, 'settingDiversity:favorite', 'settingMoodEnergy:calm', 'settingLanguage:russian']
+    seeds, mode = await wave_seeds(client, {'diversity': 'default'})
+    assert mode == 'default' and seeds[1] == 'station:defaults'

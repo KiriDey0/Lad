@@ -356,61 +356,42 @@ class YandexApi(
         check(response.optString("result") == "ok") { "Яндекс не подтвердил настройки волны" }
     }
 
-    suspend fun waveSeeds(): List<String>? {
-        val info = arr("/rotor/station/user:onyourwave/info").optJSONObject(0) ?: return null
-        val current = info.optJSONObject("settings2") ?: return null
-        val restrictions = info.optJSONObject("station")?.optJSONObject("restrictions2") ?: return null
+    internal suspend fun waveSeeds(selected: Map<String, String> = emptyMap()): Pair<List<String>, String> {
+        val info = arr("/rotor/station/user:onyourwave/info").optJSONObject(0)
+            ?: error("Яндекс пока не вернул настройки волны")
+        val current = info.optJSONObject("settings2")
+        val restrictions = info.optJSONObject("station")?.optJSONObject("restrictions2")
         val seeds = mutableListOf("user:onyourwave")
-        for (key in listOf("diversity", "moodEnergy", "language")) {
-            val options = restrictions.optJSONObject(key)?.optJSONArray("possibleValues") ?: return null
-            val choice = (0 until options.length()).mapNotNull { options.optJSONObject(it) }
-                .firstOrNull { it.optString("value") == current.optString(key) } ?: return null
-            val seed = choice.optString("serializedSeed").takeIf { it.isNotBlank() } ?: return null
-            seeds += seed
+        val settings = listOf(
+            Triple("diversity", "diversity", "settingDiversity"),
+            Triple("mood_energy", "moodEnergy", "settingMoodEnergy"),
+            Triple("language", "language", "settingLanguage"),
+        )
+        for ((key, apiKey, prefix) in settings) {
+            val value = selected[key] ?: current?.optString(apiKey).orEmpty()
+            if (value.isBlank()) continue
+            val choice = restrictions?.optJSONObject(apiKey)?.optJSONArray("possibleValues")
+                ?.objects()?.firstOrNull { it.optString("value") == value }
+            seeds += choice?.optString("serializedSeed")?.takeIf { it.isNotBlank() } ?: "$prefix:$value"
         }
-        return seeds
+        val diversity = selected["diversity"] ?: current?.optString("diversity").orEmpty()
+        return seeds to diversity.ifBlank { "default" }
     }
 
-    fun waveSession(blockExplicit: () -> Boolean): WaveSession {
-        val source = YandexWaveSource(this, blockExplicit)
-        return WaveSession(source::fetch, source::report)
-    }
-
-    suspend fun wave(after: String = ""): Pair<List<Track>, String> {
-        val j =
-            obj(
-                "/rotor/station/user:onyourwave/tracks",
-                if (after.isBlank()) emptyMap() else mapOf("queue" to after),
-            )
-        return j.array("sequence")
-            .objects()
-            .mapNotNull { it.optJSONObject("track") }
-            .map(Track::fromApi) to j.text("batchId")
-    }
-
-    suspend fun radioFeedback(type: String, track: Track?, batch: String, seconds: Long = 0) {
-        val j =
-            JSONObject()
-                .put("type", type)
-                .put("timestamp", java.time.Instant.now().toString())
-                .put("from", "lad-tv")
-        if (track != null) j.put("trackId", track.id)
-        if (seconds > 0 || type == "skip" || type == "trackFinished")
-            j.put("totalPlayedSeconds", seconds.coerceAtLeast(0))
-        rawJson("${base}/rotor/station/user:onyourwave/feedback?batch-id=${encode(batch)}", j)
-    }
-
-    suspend fun rawJson(url: String, json: JSONObject): JSONObject =
-        withContext(Dispatchers.IO) {
+    suspend fun rawJson(url: String, json: JSONObject, timeoutMs: Long? = null): JSONObject {
+        val auth = token()
+        return withContext(Dispatchers.IO) {
             val body = json.toString().toRequestBody("application/json".toMediaType())
             http
                 .newCall(
                     Request.Builder()
                         .url(url)
-                        .header("Authorization", "OAuth ${token()}")
+                        .header("Authorization", "OAuth $auth")
+                        .header("X-Yandex-Music-Client", MUSIC_CLIENT)
                         .post(body)
                         .build()
                 )
+                .also { call -> if (timeoutMs != null) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS) }
                 .execute()
                 .use {
                     if (!it.isSuccessful)
@@ -418,6 +399,7 @@ class YandexApi(
                     JSONObject(it.body?.string().orEmpty())
                 }
         }
+    }
 
     suspend fun like(uid: String, id: String, type: String, value: Boolean) {
         val result =

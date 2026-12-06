@@ -116,6 +116,16 @@ class MusicEngine(
     private var stationPauseUntil = 0L
     private var demoAt = 0L
     private var radio: WaveSession? = null
+    private val waveRecent = mutableMapOf<Pair<String, String>, MutableList<String>>()
+    private var wavePlayback: WavePlayback? = null
+    private var audioGeneration = 0L
+    private var failedAudioGeneration = -1L
+    private var retriedAudio = false
+    private var transferringAudio = false
+    private val startedWaveSessions = mutableSetOf<String>()
+    private var waveCheckpointAt = 0L
+    private val pendingQueueWrites = linkedMapOf<String, SavedQueue>()
+    private var queueWriteJob: Job? = null
     private val stationContinuity = StationContinuity()
     private var expected = ""
     private var advancing = false
@@ -151,6 +161,7 @@ class MusicEngine(
 
     private fun update(block: (MusicState) -> MusicState) {
         mutable.update(block)
+        observeWavePlayback()
     }
 
     fun notice(message: String) {
@@ -198,18 +209,23 @@ class MusicEngine(
                         value == Player.STATE_ENDED &&
                             state.value.output == "phone" &&
                             !state.value.demo
-                    )
-                        task { advance(1, true) }
+                    ) {
+                        val generation = audioGeneration
+                        task { advance(1, automatic = true, localGeneration = generation) }
+                    }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (state.value.output != "phone") return
+                    val generation = audioGeneration
+                    failedAudioGeneration = generation
                     update { it.copy(playing = false, loading = false) }
-                    notice("Не удалось воспроизвести аудио. Попробуй включить трек снова.")
+                    if (!transferringAudio) task { recoverLocalAudio(generation, error) }
                 }
             }
         )
         val localQueue = storage.queue("local-device")
-        if (localQueue.first.isNotEmpty()) update { it.copy(queue = localQueue.first, index = localQueue.second, owned = false) }
+        if (localQueue.tracks.isNotEmpty()) update { it.copy(queue = localQueue.tracks, index = localQueue.index, owned = false) }
         task {
             accessToken =
                 runCatching { storage.token() }
@@ -222,15 +238,7 @@ class MusicEngine(
                 try {
                     val p = api.profile()
                     requireOperation(epoch)
-                    val saved = storage.queue(p.uid)
-                    update {
-                        it.copy(
-                            profile = p,
-                            queue = saved.first,
-                            index = saved.second,
-                            owned = false,
-                        )
-                    }
+                    restoreAccountQueue(p, state.value)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -250,7 +258,7 @@ class MusicEngine(
                         it.copy(positionMs = (it.positionMs + delta).coerceAtMost(it.durationMs))
                     }
                     if (state.value.positionMs >= s.durationMs) task { advance(1, true) }
-                } else if (s.output == "phone" && !s.demo && s.track != null) {
+                } else if (s.output == "phone" && !s.demo && s.track != null && player.currentMediaItem?.mediaId == s.track?.id) {
                     update {
                         it.copy(
                             positionMs = player.currentPosition.coerceAtLeast(0),
@@ -289,17 +297,8 @@ class MusicEngine(
             player.pause()
             station?.close()
             station = null
-            val saved = storage.queue(profile.uid)
-            radio = null
             stationContinuity.reset()
-            update {
-                MusicState(
-                    profile = profile,
-                    queue = saved.first,
-                    index = saved.second,
-                    settings = it.settings,
-                )
-            }
+            restoreAccountQueue(profile, MusicState(settings = state.value.settings))
             task { refreshDevices() }
         } catch (e: Exception) {
             if (epoch == operationEpoch) accessToken = old
@@ -404,9 +403,67 @@ class MusicEngine(
             task { pause() }
     }
 
+    private fun restoreAccountQueue(profile: Profile, base: MusicState) {
+        val saved = storage.queue(profile.uid)
+        val current = saved.tracks.getOrNull(saved.index)
+        val config = saved.wave?.takeIf { current != null }
+        radio = config?.let { createWave(profile.uid, it) }
+        startedWaveSessions.clear()
+        if (config != null) startedWaveSessions.addAll(saved.startedSessions)
+        val progress = saved.progress?.takeIf { config != null && current?.waveRef != null }
+        wavePlayback = if (current != null && current.waveRef != null && config != null)
+            WavePlayback(current, progress) else null
+        if (progress?.started == true) current?.waveRef?.let { startedWaveSessions.add(it.session) }
+        update {
+            base.copy(
+                profile = profile,
+                queue = saved.tracks,
+                index = saved.index,
+                owned = config != null,
+                source = if (config != null) "Моя волна" else base.source,
+                positionMs = (progress?.position ?: 0).coerceAtMost(current?.durationMs ?: 0),
+                durationMs = current?.durationMs ?: 0,
+            )
+        }
+    }
+
     fun persist() {
-        state.value.let {
-            if (!it.demo) {storage.queue(it.profile?.uid ?: "local-device", it.queue, it.index); if(it.queue.any {t->t.isLocal})storage.queue("local-device",it.queue.filter {t->t.isLocal},it.queue.take(it.index+1).count {t->t.isLocal}-1)}
+        val s = state.value
+        if (s.demo) return
+        val wave = radio?.source?.configuration()?.takeIf { s.owned }
+        val progress = s.track?.let { t ->
+            wavePlayback?.takeIf { wave != null && it.matches(t) }
+                ?.progress(s.positionMs, SystemClock.elapsedRealtime())
+        }
+        val uid = s.profile?.uid ?: "local-device"
+        pendingQueueWrites[uid] = SavedQueue(s.queue, s.index, wave, progress, startedWaveSessions.toSet())
+        if (queueWriteJob?.isActive == true) return
+        queueWriteJob = scope.launch {
+            while (pendingQueueWrites.isNotEmpty()) {
+                val writes = pendingQueueWrites.toMap()
+                pendingQueueWrites.clear()
+                withContext(Dispatchers.IO) {
+                    for ((account, saved) in writes) {
+                        storage.writeQueue(account, saved)
+                        if (account != "local-device" && saved.tracks.any { it.isLocal }) {
+                            storage.writeQueue("local-device", SavedQueue(saved.tracks.filter { it.isLocal },
+                                saved.tracks.take(saved.index + 1).count { it.isLocal } - 1))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkpointWave(force: Boolean = false) {
+        val s = state.value
+        val uid = s.profile?.uid ?: return
+        val t = s.track ?: return
+        val played = wavePlayback?.takeIf { radio != null && s.owned && it.matches(t) } ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (force || (s.playing && now - waveCheckpointAt >= 10_000)) {
+            waveCheckpointAt = now
+            storage.saveWaveProgress(uid, played.progress(s.positionMs, now))
         }
     }
 
@@ -430,25 +487,79 @@ class MusicEngine(
         check(!(s.settings.blockExplicit && fresh.explicit)) {
             "Трек 18+ пропущен: включён фильтр контента"
         }
-        return fresh
+        return fresh.copy(waveRef = track.waveRef)
     }
 
-    private suspend fun start(index: Int, position: Long = 0, paused: Boolean = false) {
+    private suspend fun recoverLocalAudio(generation: Long, error: PlaybackException) {
+        val remote = player.currentMediaItem?.localConfiguration?.uri?.scheme == "https"
+        val retryable = error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+        )
+        var skipUnavailable = false
+        if (remote && retryable && !retriedAudio) {
+            val recovered = playbackLock {
+                val s = state.value
+                if (generation != audioGeneration || !s.owned || s.output != "phone") return@playbackLock true
+                retriedAudio = true
+                try {
+                    start(s.index, s.positionMs, preservePlayback = true)
+                    return@playbackLock true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiError) {
+                    if (e.code == 404 && radio != null) {
+                        update { it.copy(queue = it.queue.mapIndexed { i, t ->
+                            if (i == it.index) t.copy(available = false) else t
+                        }) }
+                        skipUnavailable = true
+                    }
+                } catch (_: Exception) {
+                    // A connection failure can affect every track. Keep the queue available for Play.
+                }
+                false
+            }
+            if (recovered) return
+        }
+        if (skipUnavailable) advance(1, failedCurrent = true, localGeneration = generation)
+        else if (failedAudioGeneration == audioGeneration)
+            notice("Не удалось воспроизвести аудио. Нажми Play, чтобы заново получить ссылку.")
+    }
+
+    private suspend fun start(index: Int, position: Long = 0, paused: Boolean = false, preservePlayback: Boolean = false) {
         val epoch = operationEpoch
         val old = state.value
         val t = checked(old.queue.getOrNull(index) ?: throw IllegalArgumentException("Выбери трек"))
         requireOperation(epoch)
-        if (old.queue.map { it.id } != state.value.queue.map { it.id })
-            throw CancellationException("Очередь изменилась")
+        val queue = state.value.queue
+        val targetIndex = when {
+            t.waveRef != null -> queue.indexOfFirst { it.id == t.id && it.waveRef == t.waveRef }
+            old.queue.map { it.id } == queue.map { it.id } -> index
+            else -> -1
+        }
+        if (targetIndex < 0) throw CancellationException("Очередь изменилась")
         metadata[t.id] = t
         foreground()
         expected = t.id.substringBefore(':')
         stationFileEnded = false
         stationContinuity.reset()
+        val previousAudioGeneration = audioGeneration
+        val previousAudioFailure = failedAudioGeneration
+        audioGeneration++
+        failedAudioGeneration = -1
+        if (!preservePlayback) retriedAudio = false
+        val previousWavePlayback = wavePlayback
+        wavePlayback = when {
+            radio == null || t.waveRef == null -> null
+            preservePlayback && previousWavePlayback?.matches(t) == true -> previousWavePlayback
+            else -> WavePlayback(t)
+        }
         update {
             it.copy(
-                index = index,
-                queue = it.queue.mapIndexed { i, item -> if (i == index) t else item },
+                index = targetIndex,
+                queue = it.queue.mapIndexed { i, item -> if (i == targetIndex) t else item },
                 loading = true,
                 externalTrack = null,
                 owned = true,
@@ -500,10 +611,13 @@ class MusicEngine(
                 }
             }
             persist()
-            val startedBatch = radio?.batch
-            if (startedBatch != null && !old.demo)
-                task { runCatching { api.radioFeedback("trackStarted", t, startedBatch) } }
+            scheduleWaveRefill()
         } catch (e: Exception) {
+            if (operationEpoch == epoch) {
+                wavePlayback = previousWavePlayback
+                audioGeneration = previousAudioGeneration
+                failedAudioGeneration = previousAudioFailure
+            }
             restorePlayback(old, epoch, e.message)
             throw e
         }
@@ -516,6 +630,7 @@ class MusicEngine(
         checked(t)
         requireOperation(epoch)
         check(tracks.size <= 5000) { "Слишком большая очередь" }
+        val oldRadio = radio
         radio = null
         stationContinuity.reset()
         originalQueue = null
@@ -525,6 +640,7 @@ class MusicEngine(
         try {
             start(index)
         } catch (e: Exception) {
+            if (operationEpoch == epoch) radio = oldRadio
             restorePlayback(old, epoch, e.message)
             throw e
         }
@@ -536,23 +652,23 @@ class MusicEngine(
         val before = state.value
         val current = before.track
         if (radio != null && before.owned && current != null) {
-            val context = api.waveSession { state.value.settings.blockExplicit }
-            val tracks =
-                context.replenish(
-                    listOf(current),
-                    current.id,
-                    before.settings.blockExplicit,
-                    isCurrent = { operationEpoch == epoch },
-                )
+            val context = newWave(value.selected)
+            val tracks = context.fill(
+                { listOf(current) }, { WAVE_AHEAD }, before.settings.blockExplicit,
+                waveSearchLimit(before.settings.blockExplicit), { operationEpoch == epoch }, startEarly = true,
+            )
             requireOperation(epoch)
             check(tracks.isNotEmpty()) {
                 "Настройки сохранены. Новых треков пока нет; прежняя очередь сохранена."
             }
             radio = context
+            if (wavePlayback?.started == true) context.remember(current.id)
             originalQueue = null
             update {
                 it.copy(queue = before.queue.take(before.index + 1) + tracks, shuffle = false)
             }
+            persist()
+            scheduleWaveRefill()
         }
     }
 
@@ -565,9 +681,12 @@ class MusicEngine(
             start(0)
             return@playbackLock
         }
-        val context = api.waveSession { state.value.settings.blockExplicit }
-        val tracks = context.replenish(emptyList(), "", state.value.settings.blockExplicit,
-            isCurrent = { operationEpoch == epoch })
+        val context = newWave()
+        val blockExplicit = state.value.settings.blockExplicit
+        val tracks = context.fill(
+            { emptyList() }, { WAVE_AHEAD + 1 }, blockExplicit,
+            waveSearchLimit(blockExplicit), { operationEpoch == epoch }, startEarly = true,
+        )
         requireOperation(epoch)
         check(tracks.isNotEmpty()) {
             "Моя волна пока не вернула подходящие треки. Попробуй ещё раз."
@@ -581,7 +700,6 @@ class MusicEngine(
         }
         try {
             start(0)
-            runCatching { context.report("radioStarted", null) }
         } catch (e: Exception) {
             if (epoch == operationEpoch) radio = oldRadio
             restorePlayback(old, epoch)
@@ -589,33 +707,110 @@ class MusicEngine(
         }
     }
 
-    private suspend fun replenishWave(context: WaveSession) {
-        val epoch = operationEpoch
+    private suspend fun newWave(selected: Map<String, String> = emptyMap()): WaveSession {
+        val uid = state.value.profile?.uid ?: error("Войди в аккаунт")
+        val (seeds, mode) = api.waveSeeds(selected)
+        return createWave(uid, WaveConfig(seeds, mode))
+    }
+
+    private fun createWave(uid: String, config: WaveConfig): WaveSession {
+        val mode = config.mode
+        val recent = waveRecent.getOrPut(uid to mode) { storage.waveRecent(uid, mode) }
+        val source = YandexWaveSource(api, config)
+        return WaveSession(source::fetch, recent, { storage.saveWaveRecent(uid, mode, it) }, source)
+    }
+
+    private fun waveSearchLimit(blockExplicit: Boolean) = if (blockExplicit) 20 else 4
+
+    private fun observeWavePlayback() {
+        val context = radio ?: return
+        val played = wavePlayback ?: return
         val s = state.value
-        val additions =
-            context.replenish(
-                s.queue.drop(s.index.coerceAtLeast(0)),
-                s.track?.id.orEmpty(),
-                s.settings.blockExplicit,
-                maxBatches = 1,
-                isCurrent = { radio === context && state.value.owned && operationEpoch == epoch },
-            )
-        if (radio !== context || !state.value.owned || operationEpoch != epoch) return
-        update {
-            val trim =
-                (it.queue.size + additions.size - 5000)
-                    .coerceAtLeast(0)
-                    .coerceAtMost(it.index.coerceAtLeast(0))
-            it.copy(queue = (it.queue.drop(trim) + additions).take(5000), index = it.index - trim)
+        val playing = s.owned && s.playing && !s.loading && s.track?.let(played::matches) == true
+        if (played.update(playing, SystemClock.elapsedRealtime())) {
+            context.remember(played.track.id)
+            startWaveSession(played.track)
+            sendWaveFeedback("trackStarted", played.track)
+            checkpointWave(force = true)
+        } else if (playing) {
+            checkpointWave()
         }
-        persist()
+    }
+
+    private fun startWaveSession(track: Track) {
+        val session = track.waveRef?.session ?: return
+        if (startedWaveSessions.add(session)) sendWaveFeedback("radioStarted", track)
+    }
+
+    private fun endWaveTrack(type: String) {
+        val played = wavePlayback ?: return
+        val seconds = played.finish(SystemClock.elapsedRealtime(), skipped = type == "skip") ?: return
+        startWaveSession(played.track)
+        sendWaveFeedback(type, played.track, seconds)
+    }
+
+    private fun sendWaveFeedback(type: String, track: Track, seconds: Double? = null) {
+        val context = radio ?: return
+        val source = context.source ?: return
+        if (track.waveRef == null || state.value.demo) return
+        source.queueFeedback(type, track, seconds, java.time.OffsetDateTime.now().toString())
+        scheduleWaveFeedback(context)
+    }
+
+    private fun scheduleWaveFeedback(context: WaveSession) {
+        val source = context.source ?: return
+        if (!source.hasFeedback() || context.feedbackJob?.isActive == true) return
+        val uid = state.value.profile?.uid
+        val token = accessToken
+        context.feedbackJob = scope.launch {
+            delay(200)
+            val valid = { uid == state.value.profile?.uid && token == accessToken && !state.value.demo }
+            if (!source.flushFeedback(valid) && valid()) notice("Не удалось отправить обратную связь «Моей волне».")
+        }
+    }
+
+    private fun waveTail(s: MusicState = state.value) = s.queue.drop(s.index.coerceAtLeast(0))
+
+    private fun waveNeeded(s: MusicState = state.value): Int {
+        val ahead = waveTail(s).drop(1).count { it.available && !(s.settings.blockExplicit && it.explicit) }
+        return (WAVE_AHEAD - ahead).coerceAtLeast(0)
+    }
+
+    private suspend fun replenishWave(context: WaveSession, fillPreview: Boolean = false) {
+        val epoch = operationEpoch
+        val valid = { radio === context && state.value.owned && operationEpoch == epoch }
+        repeat(if (fillPreview) 2 else 1) {
+            val additions = try {
+                context.fill({ waveTail() }, { waveNeeded() }, state.value.settings.blockExplicit, 1, valid,
+                    startEarly = true)
+            } finally {
+                if (valid()) scheduleWaveFeedback(context)
+            }
+            if (additions.isEmpty() || !valid()) return
+            update {
+                val trim = (it.queue.size + additions.size - 5000).coerceIn(0, it.index.coerceAtLeast(0))
+                it.copy(queue = it.queue.drop(trim) + additions, index = it.index - trim)
+            }
+            persist()
+            if (waveNeeded() == 0) return
+        }
+    }
+
+    private fun scheduleWaveRefill() {
+        val context = radio ?: return
+        if (state.value.demo || waveNeeded() == 0 || context.refillJob?.isActive == true) return
+        context.refillJob = task { replenishWave(context, fillPreview = true) }
     }
 
     suspend fun advance(
         direction: Int,
         automatic: Boolean = false,
         coverSelection: Pair<CoverWindow, Int>? = null,
+        failedCurrent: Boolean = false,
+        localGeneration: Long? = null,
     ) = playbackLock {
+        if (localGeneration != null && (localGeneration != audioGeneration || state.value.output != "phone"))
+            return@playbackLock
         if (advancing) return@playbackLock
         val epoch = operationEpoch
         advancing = true
@@ -632,26 +827,17 @@ class MusicEngine(
                 return@playbackLock
             }
             val context = radio
-            if (context != null && !s.demo && direction > 0)
-                runCatching {
-                    context.report(
-                        if (automatic) "trackFinished" else "skip",
-                        s.track,
-                        s.positionMs / 1000,
-                    )
-                }
-            requireOperation(epoch)
-            var refills = 0
-            val refillLimit = if (s.settings.blockExplicit) 20 else 4
-            if (context != null && !s.demo && direction > 0 && s.queue.size - s.index < 3) {
-                replenishWave(context)
-                requireOperation(epoch)
-                refills++
-                if (radio !== context || !state.value.owned) return@playbackLock
+            if (!failedCurrent && context != null && !s.demo && (direction > 0 ||
+                    nextPlayable(s.queue, s.index, direction, s.repeat, s.settings.blockExplicit) != null)
+            ) {
+                endWaveTrack(if (automatic) "trackFinished" else "skip")
             }
+            var refills = 0
+            val refillLimit = waveSearchLimit(s.settings.blockExplicit)
             val tried = mutableSetOf<String>()
             while (true) {
                 val current = state.value
+                val repeatMode = if (context != null && direction > 0 && current.repeat == 2) 0 else current.repeat
                 var candidate =
                     if (automatic && current.repeat == 1) current.index
                     else
@@ -659,7 +845,7 @@ class MusicEngine(
                             current.queue,
                             current.index,
                             direction,
-                            current.repeat,
+                            repeatMode,
                             current.settings.blockExplicit,
                         )
                 val walked = mutableSetOf<Int>()
@@ -671,7 +857,8 @@ class MusicEngine(
                             return@playbackLock
                         } catch (e: Exception) {
                             if (
-                                e !is LocalFileUnavailable && (!state.value.settings.blockExplicit ||
+                                e !is LocalFileUnavailable && !(e is ApiError && e.code == 404) &&
+                                    (!state.value.settings.blockExplicit ||
                                     !e.message.orEmpty().contains("18+"))
                             )
                                 throw e
@@ -682,7 +869,7 @@ class MusicEngine(
                             state.value.queue,
                             candidate,
                             direction,
-                            current.repeat,
+                            repeatMode,
                             current.settings.blockExplicit,
                         )
                 }
@@ -709,31 +896,9 @@ class MusicEngine(
     suspend fun jump(index: Int) = playbackLock {
         val epoch = operationEpoch
         val old = state.value
-        val context = radio
-        if (context != null && !old.demo && old.index != index)
-            runCatching { context.report("skip", old.track, old.positionMs / 1000) }
+        if (old.index != index && radio != null) endWaveTrack("skip")
         requireOperation(epoch)
         start(index)
-        if (context != null && !old.demo && state.value.queue.size - index < 3) {
-            runCatching {
-                    val additions =
-                        context.replenish(
-                            state.value.queue.drop(index),
-                            state.value.track?.id.orEmpty(),
-                            state.value.settings.blockExplicit,
-                            isCurrent = { radio === context && state.value.owned && operationEpoch == epoch },
-                        )
-                    if (radio === context && state.value.owned && operationEpoch == epoch) {
-                        update { it.copy(queue = it.queue + additions) }
-                        persist()
-                    }
-                }
-                .onFailure {
-                    notice(
-                        "Трек играет. Не удалось обновить хвост волны; «Следующий» повторит запрос."
-                    )
-                }
-        }
     }
 
     suspend fun toggle() {
@@ -750,6 +915,7 @@ class MusicEngine(
         else player.pause()
         update { it.copy(playing = false) }
         stationPlaying = false
+        checkpointWave(force = true)
     }
 
     suspend fun resume() {
@@ -763,11 +929,11 @@ class MusicEngine(
             demoAt = SystemClock.elapsedRealtime()
             update { it.copy(playing = true) }
         } else if (s.output == "station") {
-            if (t.isLocal) { playbackLock { start(s.index, s.positionMs) } } else if (stationContinuity.pending != null) {
-                if (radio != null) advance(1) else playbackLock { start(s.index, s.positionMs) }
+            if (t.isLocal) { playbackLock { start(s.index, s.positionMs, preservePlayback = true) } } else if (stationContinuity.pending != null) {
+                if (radio != null) advance(1) else playbackLock { start(s.index, s.positionMs, preservePlayback = true) }
             } else station?.command(JSONObject().put("command", "play"))
-        } else if (player.currentMediaItem?.mediaId != t.id) {
-            playbackLock { start(s.index, s.positionMs) }
+        } else if (player.currentMediaItem?.mediaId != t.id || failedAudioGeneration == audioGeneration) {
+            playbackLock { start(s.index, s.positionMs, preservePlayback = true) }
         } else player.play()
     }
 
@@ -782,6 +948,7 @@ class MusicEngine(
             stationAt = SystemClock.elapsedRealtime()
         } else player.seekTo(p)
         update { it.copy(positionMs = p) }
+        checkpointWave(force = true)
     }
 
     suspend fun volume(value: Float) {
@@ -868,6 +1035,7 @@ class MusicEngine(
         val s = state.value
         val liked = !track.liked
         if (track.isLocal) localLibrary.like(track.id,liked) else if (!s.demo) api.like(s.profile?.uid ?: error("Войди в аккаунт"), track.id, "track", liked)
+        s.track?.takeIf { it.id == track.id }?.let { sendWaveFeedback(if (liked) "like" else "unlike", it) }
         update {
             it.copy(
                 queue = it.queue.map { t -> if (t.id == track.id) t.copy(liked = liked) else t },
@@ -935,20 +1103,33 @@ class MusicEngine(
         }
         checked(t)
         requireOperation(epoch)
-        if (!s.demo) station?.command(JSONObject().put("command", "stop"))
         val q = if (s.owned) s.queue else listOf(t)
         val index = if (s.owned) s.index else 0
         update { it.copy(output = "phone", queue = q, index = index, owned = true) }
+        transferringAudio = true
         try {
-            start(index, position, !wasPlaying)
+            start(index, position, !wasPlaying, preservePlayback = true)
+            if (!s.demo) {
+                val generation = audioGeneration
+                withTimeout(10_000) {
+                    while (failedAudioGeneration != generation &&
+                        (player.playbackState != Player.STATE_READY || wasPlaying && !player.isPlaying)
+                    ) delay(25)
+                }
+                check(failedAudioGeneration != generation) { "Не удалось открыть аудио на этом устройстве." }
+                requireOperation(epoch)
+                if (wasPlaying) station?.stopConfirmed()
+            }
             station?.close()
             station = null
             update { it.copy(connection = "disconnected") }
         } catch (e: Exception) {
+            player.pause()
             requireOperation(epoch)
             restorePlayback(s, epoch)
-            if (wasPlaying) runCatching { station?.command(JSONObject().put("command", "play")) }
             throw e
+        } finally {
+            transferringAudio = false
         }
     }
 
@@ -966,15 +1147,12 @@ class MusicEngine(
             return@playbackLock
         }
         val t = s.track
-        val position =
-            if (s.output == "phone") player.currentPosition.coerceAtLeast(0) else s.positionMs
         val wasPlaying = s.playing
         if (t != null) checked(t)
         requireOperation(epoch)
         val host = manualHost.ifBlank { device.host }
         check(host.isNotBlank()) { "Укажи локальный IP этой Станции" }
         val selected = device.copy(host = localIp(host))
-        player.pause()
         val oldStation = station
         lateinit var candidate: StationClient
         candidate =
@@ -984,44 +1162,56 @@ class MusicEngine(
                 scope,
                 { if (station === candidate) stationState(it) },
                 { status, message ->
-                    if (station === oldStation || station?.device?.id == selected.id)
+                    if (station === candidate)
                         update { it.copy(connection = status, message = message ?: it.message) }
                 },
             )
-        update { it.copy(loading = true, playing = false) }
         var stage = "подключение к Станции"
+        var startedCandidate = false
         try {
             candidate.connect()
             requireOperation(epoch)
+            val position = if (s.output == "phone" && t != null && player.currentMediaItem?.mediaId == t.id)
+                player.currentPosition.coerceAtLeast(0) else state.value.positionMs
+            val confirmed = if (t != null) {
+                val localUrl = if (t.isLocal) stationStream(t, selected.host) else null
+                stage = "запуск трека на Станции"
+                startedCandidate = true
+                if (localUrl != null) candidate.playLocal(t, localUrl, position, !wasPlaying)
+                else candidate.play(t, position, !wasPlaying)
+            } else null
+            requireOperation(epoch)
+            if (oldStation != null && s.output == "station" && oldStation.device.id != selected.id && wasPlaying) {
+                stage = "остановка прежней Станции"
+                oldStation.stopConfirmed()
+                requireOperation(epoch)
+            }
             station = candidate
+            if (s.output == "phone") player.pause()
+            if (t != null) {
+                expected = t.id.substringBefore(':')
+                stationContinuity.reset()
+            }
             update {
                 it.copy(
                     output = "station",
                     deviceId = selected.id,
                     devices = it.devices.map { d -> if (d.id == selected.id) selected else d },
                     connection = "connected",
-                    loading = true,
+                    loading = false,
+                    playing = false,
                 )
             }
-            if (t != null) {
-                expected = t.id.substringBefore(':')
-                stationContinuity.reset()
-                val localUrl = if (t.isLocal) stationStream(t, selected.host) else null
-                stage = "запуск трека на Станции"
-                val confirmed = if (localUrl != null) candidate.playLocal(t, localUrl, position, !wasPlaying) else candidate.play(t, position, !wasPlaying)
-                requireOperation(epoch)
-                stationState(confirmed)
-            }
+            if (confirmed != null) stationState(confirmed)
             oldStation?.close()
             update { it.copy(loading = false) }
             storage.host(s.profile?.uid.orEmpty(), selected.id, selected.host)
         } catch (e: Exception) {
-            runCatching { candidate.command(JSONObject().put("command", "stop")) }
+            if (startedCandidate) runCatching { candidate.command(JSONObject().put("command", "stop")) }
             candidate.close()
             requireOperation(epoch)
             station = oldStation
             restorePlayback(s, epoch)
-            if (s.output == "phone" && wasPlaying) player.play()
             val error = stationTransferError(stage, e)
             if (t?.isLocal == true && stage == "запуск трека на Станции") {
                 throw IllegalStateException("${error.message} ${localMedia.diagnostics(t.id)}", error)
@@ -1099,8 +1289,10 @@ class MusicEngine(
             )
         }
         if (changed) {
+            val wasWave = radio != null
             radio = null
             stationContinuity.reset()
+            if (wasWave) persist()
             notice("Музыку переключили вне Лада. Прежняя очередь сохранена.")
         }
         if (t != null && !t.isLocal && cached == null && lastHydrated != id) {

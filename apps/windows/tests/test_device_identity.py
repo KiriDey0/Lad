@@ -88,6 +88,7 @@ async def test_explicit_override_requires_exact_identity_and_does_not_persist(mo
     calls = []
     class Station:
         def __init__(self, *args, **kwargs): calls.append(args[2]['id'])
+        latest_state = None
         async def connect(self): calls.append('connect')
         async def close(self): pass
     monkeypatch.setattr(module, 'Station', Station)

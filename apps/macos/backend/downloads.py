@@ -36,13 +36,17 @@ class AudioVariant:
     bitrate: int
 
 
+class AudioUnavailable(ValueError):
+    """The catalog has no full playable version of this track."""
+
+
 def select_audio(values, quality):
     target, preferred = QUALITY[quality]
     candidates = [value for value in values
                   if value.codec in CODECS and isinstance(value.bitrate_in_kbps, int)
                   and value.bitrate_in_kbps > 0 and not getattr(value, 'preview', False)]
     if not candidates:
-        raise ValueError('Яндекс не вернул доступный поток для этого трека.')
+        raise AudioUnavailable('Яндекс не вернул доступный поток для этого трека.')
     return min(candidates, key=lambda value: (
         abs(value.bitrate_in_kbps - target), value.bitrate_in_kbps > target,
         CODECS[value.codec] != preferred,
@@ -408,7 +412,7 @@ class Downloads:
                     except TimeoutError:
                         delay = min(delay * 2, 60)
                     continue
-                message = str(error) if type(error) is ValueError else 'Не удалось скачать трек.'
+                message = str(error) if isinstance(error, ValueError) else 'Не удалось скачать трек.'
                 with self.db:
                     self.db.execute('UPDATE tracks SET request=NULL,error=? WHERE id=? AND request=?',
                                     (message, row['id'], row['request']))

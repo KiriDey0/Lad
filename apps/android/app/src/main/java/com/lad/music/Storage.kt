@@ -12,8 +12,18 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.*
 
+internal data class SavedQueue(
+    val tracks: List<Track> = emptyList(),
+    val index: Int = -1,
+    val wave: WaveConfig? = null,
+    val progress: WaveProgress? = null,
+    val startedSessions: Set<String> = emptySet(),
+)
+
 class Storage(private val context: Context) {
     private val prefs = context.getSharedPreferences("lad", Context.MODE_PRIVATE)
+    private val progressPrefs = context.getSharedPreferences("lad-progress", Context.MODE_PRIVATE)
+    private val writtenTracks = linkedMapOf<String, Pair<List<Track>, Boolean>>()
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -108,24 +118,69 @@ class Storage(private val context: Context) {
             .apply()
     }
 
-    fun queue(uid: String): Pair<List<Track>, Int> =
-        runCatching {
-                val j = JSONObject(prefs.getString("queue:$uid", "{}")!!)
-                j.array("tracks").objects().map(Track::fromJson) to j.optInt("index", -1)
-            }
-            .getOrDefault(emptyList<Track>() to -1)
+    internal fun queue(uid: String): SavedQueue = runCatching {
+        val stored = prefs.all
+        val composition = stored["queue:$uid"] as? String ?: return@runCatching SavedQueue()
+        val separateCursor = stored["queueCursor:$uid"] as? String
+        val legacy = if (separateCursor == null) JSONObject(composition) else null
+        val cursor = separateCursor?.let(::JSONObject) ?: checkNotNull(legacy)
+        val items = legacy?.array("tracks") ?: JSONArray(composition)
+        val wave = cursor.optJSONObject("wave")?.let(WaveConfig::read)
+        val index = cursor.optInt("index", -1)
+        val tracks = items.objects().map { item ->
+            val t = Track.fromJson(item)
+            val ref = if (wave != null) item.optJSONObject("waveRef") else null
+            val session = ref?.optString("session").orEmpty()
+            val batch = ref?.optString("batch").orEmpty()
+            if (session.isNotBlank() && batch.isNotBlank()) t.copy(waveRef = WaveTrackRef(session, batch)) else t
+        }
+        val progress = cursor.optJSONObject("progress")?.let(WaveProgress::read)
+        val checkpoint = (progressPrefs.getString(uid, null) ?: prefs.getString("waveProgress:$uid", null))?.let {
+            runCatching { WaveProgress.read(JSONObject(it)) }.getOrNull()
+        }
+        val latest = checkpoint?.takeIf { progress != null && it.playId == progress.playId &&
+            it.updatedAt >= progress.updatedAt } ?: progress
+        val started = cursor.optJSONArray("startedSessions") ?: JSONArray()
+        SavedQueue(tracks, index, wave, latest, (0 until started.length()).map { started.optString(it) }.toSet())
+    }.getOrDefault(SavedQueue())
 
-    fun queue(uid: String, tracks: List<Track>, index: Int) {
-        prefs
-            .edit()
-            .putString(
-                "queue:$uid",
-                JSONObject()
-                    .put("tracks", JSONArray(tracks.map(Track::json)))
-                    .put("index", index)
-                    .toString(),
-            )
-            .apply()
+    /** Called by the engine's single IO writer. The cursor and a changed composition commit together. */
+    internal fun writeQueue(uid: String, saved: SavedQueue) {
+        val wave = saved.wave
+        val cursor = JSONObject().put("index", saved.index)
+        if (wave != null) {
+            cursor.put("wave", wave.json()).put("progress", saved.progress?.json())
+                .put("startedSessions", JSONArray(saved.startedSessions.toList().takeLast(64)))
+        }
+        val editor = prefs.edit().putString("queueCursor:$uid", cursor.toString())
+        val composition = saved.tracks to (wave != null)
+        if (writtenTracks[uid] != composition || !prefs.contains("queueCursor:$uid")) {
+            val items = saved.tracks.map { t ->
+                t.json().apply {
+                    if (wave != null) t.waveRef?.let { ref ->
+                        put("waveRef", JSONObject().put("session", ref.session).put("batch", ref.batch))
+                    }
+                }
+            }
+            editor.putString("queue:$uid", JSONArray(items).toString())
+            writtenTracks.remove(uid)
+            writtenTracks[uid] = composition
+            if (writtenTracks.size > 3) writtenTracks.remove(writtenTracks.keys.first())
+        }
+        editor.apply()
+    }
+
+    internal fun saveWaveProgress(uid: String, progress: WaveProgress) {
+        progressPrefs.edit().putString(uid, progress.json().toString()).apply()
+    }
+
+    internal fun waveRecent(uid: String, mode: String): MutableList<String> =
+        JSONArray(prefs.getString("waveRecent:$uid:$mode", "[]"))
+            .let { values -> (0 until values.length()).mapNotNull { values.optString(it).takeIf(String::isNotBlank) } }
+            .takeLast(WAVE_HISTORY).toMutableList()
+
+    internal fun saveWaveRecent(uid: String, mode: String, tracks: List<String>) {
+        prefs.edit().putString("waveRecent:$uid:$mode", JSONArray(tracks).toString()).apply()
     }
 
     fun host(uid: String, id: String) = prefs.getString("host:$uid:$id", "").orEmpty()

@@ -98,11 +98,17 @@ async def test_local_filter_restores_from_saved_settings_without_account_request
 async def test_wave_starts_from_unmarked_track_when_filter_enabled(content_engine):
     engine=content_engine;engine.block_explicit=True
     class Client:
-        async def rotor_station_tracks(self,id_):
+        async def rotor_station_info(self, station):
+            return [SimpleNamespace(settings2=None, station=SimpleNamespace(restrictions2=None))]
+        async def rotor_session_new(self, seeds, **kwargs):
+            assert kwargs['allow_explicit'] is False
             return SimpleNamespace(sequence=[SimpleNamespace(track=metadata('1',True)),
-                                             SimpleNamespace(track=metadata('2'))],batch_id='batch')
+                                             SimpleNamespace(track=metadata('2'))],
+                                   batch_id='batch', radio_session_id='session')
+        async def rotor_session_tracks(self, session, **kwargs):
+            return SimpleNamespace(sequence=[], batch_id='empty')
         async def tracks(self,id_):return [metadata(id_)]
-        async def rotor_station_feedback(self,*args,**kwargs):pass
+        async def rotor_session_feedback(self,*args,**kwargs):pass
     engine.music.client=Client()
     async def stream(id_):return 'https://example.test/audio'
     engine.stream=stream

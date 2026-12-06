@@ -79,24 +79,25 @@ class Queue:
         self.tracks = copy.deepcopy(tracks)
         # New additions always get a fresh identity, even if copied from this queue.
         self.tracks = [dict(t, queueEntryId=str(uuid.uuid4())) for t in self.tracks]
-        self.original = copy.deepcopy(self.tracks)
+        self.original = self.tracks.copy()
         self.index, self.source, self.owned, self.shuffled = index, source, True, False
 
-    def next_index(self, direction: int = 1, automatic: bool = False) -> int | None:
+    def next_index(self, direction: int = 1, automatic: bool = False, *, after=None, wrap=True) -> int | None:
         if not self.tracks:
             return None
+        index = self.index if after is None else after
         if automatic and self.repeat == 'one':
-            return self.index
-        target = self.index + direction
+            return index
+        target = index + direction
         if 0 <= target < len(self.tracks):
             return target
-        return target % len(self.tracks) if self.repeat == 'all' else None
+        return target % len(self.tracks) if wrap and self.repeat == 'all' else None
 
     def add(self, tracks: list[dict], next_: bool = False):
         start = max(0, self.index + 1) if next_ else len(self.tracks)
         self.ensure_entries()
         self.tracks[start:start] = [dict(copy.deepcopy(t), queueEntryId=str(uuid.uuid4())) for t in tracks]
-        self.original = copy.deepcopy(self.tracks)
+        self.original = self.tracks.copy()
 
     def remove(self, index: int):
         if not 0 <= index < len(self.tracks):
@@ -106,7 +107,7 @@ class Queue:
         self.tracks.pop(index)
         if index < self.index:
             self.index -= 1
-        self.original = copy.deepcopy(self.tracks)
+        self.original = self.tracks.copy()
 
     def move(self, from_: int, to: int):
         if not (0 <= from_ < len(self.tracks) and 0 <= to < len(self.tracks)):
@@ -116,14 +117,14 @@ class Queue:
         order.insert(to, order.pop(from_))
         self.tracks = [self.tracks[i] for i in order]
         self.index = order.index(current) if current >= 0 else -1
-        self.original = copy.deepcopy(self.tracks)
+        self.original = self.tracks.copy()
 
     def shuffle(self, enabled: bool):
         if enabled == self.shuffled:
             return
         self.ensure_entries()
         if enabled:
-            self.original = copy.deepcopy(self.tracks)
+            self.original = self.tracks.copy()
             tail = self.tracks[self.index + 1:]
             random.shuffle(tail)
             self.tracks[self.index + 1:] = tail

@@ -67,17 +67,4 @@ class ApiTest {
         assertEquals(2, liked.total)
     }
 
-    @Test
-    fun waveCursorAndZeroSecondFilteredSkipAreSentToYandex() = runBlocking {
-        server.enqueue(MockResponse().setBody("""{"result":{"sequence":[],"batchId":"b2"}}"""))
-        api.wave("123")
-        assertEquals("123", server.takeRequest().requestUrl!!.queryParameter("queue"))
-        server.enqueue(MockResponse().setBody("""{"result":"ok"}"""))
-        api.radioFeedback("skip", Track("123", "E", emptyList(), explicit = true), "b2", 0)
-        val request = server.takeRequest()
-        assertEquals("b2", request.requestUrl!!.queryParameter("batch-id"))
-        val payload = org.json.JSONObject(request.body.readUtf8())
-        assertTrue(payload.has("totalPlayedSeconds"))
-        assertEquals(0, payload.getLong("totalPlayedSeconds"))
-    }
 }

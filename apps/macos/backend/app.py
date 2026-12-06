@@ -18,14 +18,17 @@ from contextlib import suppress
 import certifi
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 if os.environ.get("LAD_MUSIC_SOURCE"):
+    # Packaged sources are part of the signed app bundle.
+    sys.dont_write_bytecode = True
     sys.path.insert(0, os.environ["LAD_MUSIC_SOURCE"])
 import aiohttp
 from yandex_music import ClientAsync
+from yandex_music.exceptions import NotFoundError
 from power_status import saving_status
 from core import Queue, cover_url, track_key
-from downloads import AudioVariant, CODECS, Downloads, select_audio, target_key
+from downloads import AudioUnavailable, AudioVariant, CODECS, Downloads, select_audio, target_key
 from music import Music, track
-from wave_radio import fetch_batch, send_feedback, search_limit
+from wave_radio import WAVE_AHEAD, WAVE_HISTORY, WaveRadio, search_limit, wave_seeds
 from device_identity import enrich_devices, device_ambiguous, AMBIGUOUS_DEVICE
 from station import Station, discover, local_host
 from local_library import LocalLibrary, LocalMediaServer, LocalFileUnavailable, local_id
@@ -97,6 +100,20 @@ class App:
         self.tasks = set()
         self.auth_code = None
         self.radio = None
+        self.wave_history = {}
+        self.wave_started_sessions = set()
+        self.wave_started_play = None
+        self.wave_ended_play = None
+        self.wave_playing_at = None
+        self.wave_played = 0
+        self.wave_resume_pending = False
+        self.wave_checkpoint_at = 0
+        self.handoff_ready = None
+        self.handoff_station_started = False
+        self.failed_audio_generation = None
+        self.retried_audio_play = None
+        self.rating_task = None
+        self.last_history_play_id = None
         self.rating_lock = asyncio.Lock()
         self.demo_followed = False
         self.advancing = False
@@ -163,11 +180,92 @@ class App:
                 'blockExplicit': self.block_explicit, 'syncVolume': self.sync_volume,
                 'audioQuality': self.downloads.quality}
 
-    def publish(self, persist=False):
-        emit('state', self.snapshot())
-        if persist and not self.demo:
-            emit('persist', {'queue': self.queue.snapshot(), 'hosts': self.hosts, 'deviceId': self.device_id,
-                             'output': self.output, 'blockExplicit': self.block_explicit, 'syncVolume': self.sync_volume})
+    def wave_progress(self):
+        current = self.queue.current
+        uid = (self.profile or {}).get('uid')
+        if not (self.radio and self.queue.owned and uid and self.play_id and current
+                and (self.playback.get('track') or {}).get('queueEntryId') == current.get('queueEntryId')):
+            return None
+        return {'uid': uid, 'entry': current['queueEntryId'], 'playId': self.play_id,
+                'position': self.current_position(), 'played': self.wave_seconds(), 'localPlayed': self.total_played,
+                'updatedAt': time.time(),
+                'started': self.wave_started_play == self.play_id, 'ended': self.wave_ended_play == self.play_id}
+
+    def checkpoint_wave(self, force=False):
+        now = time.monotonic()
+        if force or now - self.wave_checkpoint_at >= 10:
+            progress = self.wave_progress()
+            if progress:
+                self.wave_checkpoint_at = now
+                emit('persistWaveProgress', progress)
+
+    def publish(self, persist=False, playback_only=False):
+        started = self.update_wave_playback()
+        state = None if playback_only else self.snapshot()
+        emit('playback' if playback_only else 'state', self.playback if playback_only else state)
+        if (persist or started) and not self.demo:
+            wave = None
+            if self.radio and self.queue.owned and self.profile:
+                wave = {'uid': self.profile['uid'], 'mode': self.radio.mode, 'seeds': self.radio.seeds,
+                        'session': self.radio.session, 'filter': self.radio.block_explicit,
+                        'started': list(self.wave_started_sessions)[-64:],
+                        'progress': self.wave_progress()}
+            emit('persist', {'queue': state['queue'] if state else self.queue.snapshot(),
+                             'hosts': self.hosts, 'deviceId': self.device_id, 'output': self.output,
+                             'blockExplicit': self.block_explicit, 'syncVolume': self.sync_volume,
+                             'waveHistory': self.wave_history, 'wave': wave})
+        elif playback_only and self.playback['playing']:
+            self.checkpoint_wave()
+
+    def restore_wave(self, saved, tracks):
+        wave = saved.get('wave')
+        uid = (self.profile or {}).get('uid')
+        if not isinstance(wave, dict) or not uid or wave.get('uid') != uid or not self.queue.current:
+            return
+        seeds, mode = wave.get('seeds'), wave.get('mode')
+        if (not isinstance(seeds, list) or not 1 <= len(seeds) <= 4 or seeds[0] != 'user:onyourwave'
+                or not all(isinstance(seed, str) and 0 < len(seed) <= 256 for seed in seeds)
+                or not isinstance(mode, str) or not mode):
+            return
+        history = self.wave_history.setdefault(uid, {}).setdefault(mode, [])
+        self.radio = WaveRadio(self.music.client, seeds, history, mode)
+        session = wave.get('session')
+        if isinstance(session, str) and session and not any(c in session for c in '/?#'):
+            self.radio.session = session
+        self.radio.block_explicit = wave.get('filter')
+        started_sessions = wave.get('started')
+        self.wave_started_sessions = ({item for item in started_sessions[-64:] if isinstance(item, str)}
+                                      if isinstance(started_sessions, list) else set())
+        for saved_track, current in zip(tracks, self.queue.tracks):
+            ref = saved_track.get('_wave')
+            if isinstance(ref, (list, tuple)) and len(ref) == 2 and all(isinstance(v, str) and v for v in ref):
+                current['_wave'] = tuple(ref)
+        self.queue.owned = True
+        current = self.queue.current
+        progress = wave.get('progress')
+        checkpoint = saved.get('waveProgress')
+        progress = progress if isinstance(progress, dict) else {}
+        checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
+        if (progress.get('playId') and all(checkpoint.get(k) == progress.get(k) for k in ('uid', 'entry', 'playId'))
+                and checkpoint.get('updatedAt', 0) >= progress.get('updatedAt', 0)):
+            progress = checkpoint
+        if progress.get('entry') != current.get('queueEntryId'):
+            progress = {}
+        self.play_id = progress.get('playId') or str(uuid.uuid4())
+        self.wave_started_play = self.play_id if progress.get('started') else None
+        if self.wave_started_play and current.get('_wave'):
+            self.wave_started_sessions.add(current['_wave'][0])
+        self.wave_ended_play = self.play_id if progress.get('ended') else None
+        played, local = progress.get('played'), progress.get('localPlayed')
+        self.wave_played = max(0, played) if isinstance(played, (int, float)) and math.isfinite(played) else 0
+        self.total_played = max(0, local) if isinstance(local, (int, float)) and math.isfinite(local) else 0
+        self.last_local_report = None
+        duration = current.get('duration') or 0
+        position = progress.get('position')
+        self.playback.update(track=current, duration=duration, playing=False, transitioning=False,
+                             position=max(0, min(duration, position)) if isinstance(position, (int, float)) else 0,
+                             positionAt=time.time() * 1000)
+        self.wave_resume_pending = True
 
     def credentials(self):
         emit('credentials', {'musicToken': self.music_token, 'cookie': self.cookie, 'refreshToken': self.refresh_token})
@@ -182,6 +280,9 @@ class App:
         await self.stop_downloads()
         profile = await self.music.login(token)
         self.require_operation(epoch)
+        if (self.profile or {}).get('uid') != profile.get('uid'):
+            self.radio = None
+            self.wave_started_sessions.clear()
         self.profile = profile
         self.music_token = token
         self.demo = False
@@ -279,14 +380,51 @@ class App:
             d['port'] = 1961
         if not d.get('host'):
             raise ValueError('Станция не найдена в локальной сети. Можно указать её IP вручную.')
-        if self.station:
-            await self.station.close()
-        self.device_id = id_
-        self.hosts[id_] = {'host': d['host'], 'port': d.get('port', 1961)}
+        epoch = self.operation_epoch
+        old = self.station
+        if old and self.device_id == id_ and old.device.get('host') == d['host'] and self.connection == 'connected':
+            return self.snapshot()
         base_url, headers = self.quasar_auth()
-        self.station = Station(self.session, headers, d, self.station_state, self.station_connection, base_url=base_url)
+        candidate = Station(self.session, headers, d,
+                            lambda state: self.station_state(state) if self.station is candidate else None,
+                            lambda status, message: self.station_connection(status, message) if self.station is candidate else None,
+                            base_url=base_url)
+        started_candidate = False
+        state = None
+        try:
+            await candidate.connect()
+            self.require_operation(epoch)
+            if old and self.output == 'station' and self.playback['track']:
+                current = self.playback['track']
+                position, was_playing = self.current_position(), self.playback['playing']
+                await self.check_content(dict(current))
+                self.require_operation(epoch)
+                started_candidate = True
+                if local_id(current['id']) or self.downloads.has(current['id']):
+                    url = await self.local_media.audio(current['id'], candidate.device['host'])
+                    state = await candidate.play_local(current, url, position, not was_playing)
+                else:
+                    state = await candidate.play_track(current['id'], position, not was_playing)
+                self.require_operation(epoch)
+                if was_playing and self.device_id != id_:
+                    await old.stop_confirmed()
+                    self.require_operation(epoch)
+        except (Exception, asyncio.CancelledError):
+            if started_candidate:
+                with suppress(Exception):
+                    await candidate.command({'command': 'stop'})
+            await candidate.close()
+            raise
+        self.station = candidate
+        self.device_id = id_
+        self.connection = 'connected'
+        self.station_message = None
+        self.hosts[id_] = {'host': d['host'], 'port': d.get('port', 1961)}
+        if state or candidate.latest_state:
+            self.station_state(state or candidate.latest_state)
+        if old:
+            await old.close()
         self.publish(True)
-        await self.station.connect()
         return self.snapshot()
 
     def station_connection(self, status, message):
@@ -302,7 +440,9 @@ class App:
         p = data.get('playerState') or {}
         id_ = track_key(p.get('id'))
         current = self.queue.current
-        t = next((t for t in self.queue.tracks if track_key(t['id']) == id_), None)
+        t = current if current and track_key(current['id']) == id_ else next(
+            (t for t in self.queue.tracks if track_key(t['id']) == id_), None
+        )
         if not t and id_:
             t = {'id': id_, 'title': p.get('title') or 'Музыка на Станции', 'artist': p.get('subtitle') or '',
                  'duration': p.get('duration') or 0, 'cover': cover_url((p.get('extra') or {}).get('coverURI')),
@@ -322,6 +462,7 @@ class App:
         if self.output != 'station':
             return
         managed_playback = self.playback
+        was_owned = self.queue.owned
         self.playback = self.station_playback.copy()
         if self.queue.owned and self.expected:
             if id_ == self.expected:
@@ -345,7 +486,10 @@ class App:
                     self.radio = None
                     self.station_continuation = None
                     emit('notice', {'message': 'Музыку переключили вне «Лада». Показываю Станцию; прежняя очередь сохранена.'})
-        self.publish()
+        self.publish(persist=was_owned != self.queue.owned, playback_only=was_owned == self.queue.owned)
+        if not self.playback['playing'] and (managed_playback['playing']
+                or abs(self.playback['position'] - managed_playback['position']) > .25):
+            self.checkpoint_wave(force=True)
 
     async def continue_station_queue(self):
         await self.advance(1, automatic=True)
@@ -426,30 +570,65 @@ class App:
                 raise
         return self.snapshot()
 
-    async def report_listen(self):
-        if self.demo or self.output != 'local' or not self.music.client or not self.playback['track'] or local_id(self.playback['track']['id']) or self.playback['track'].get('offlineOnly') or self.total_played < .5:
-            return
-        t, play_id, total, end = copy.deepcopy(self.playback['track']), self.play_id, self.total_played, self.current_position()
-        try:
-            await self.music.client.play_audio(t['id'], 'lad-desktop', t.get('albumId') or '0',
-                play_id=play_id, track_length_seconds=round(t['duration']),
-                total_played_seconds=total, end_position_seconds=end)
-        except Exception:
-            self.feedback_error = 'Не удалось обновить историю прослушивания в Яндекс Музыке.'
+    def listening_report(self):
+        track_ = self.playback['track']
+        client, play_id, total = self.music.client, self.play_id, self.total_played
+        if (self.demo or not client or not track_ or not play_id or play_id == self.last_history_play_id
+                or local_id(track_['id']) or track_.get('offlineOnly') or total < .5):
+            return None
+        return client, play_id, track_['id'], track_.get('albumId') or '0', round(track_['duration']), total, self.current_position()
 
-    async def start_track(self, index, position=0, paused=False):
+    def report_listen(self, report):
+        if not report:
+            return
+        client, play_id, id_, album, length, total, end = report
+        self.last_history_play_id = play_id
+
+        async def send():
+            try:
+                accepted = await client.play_audio(id_, 'lad-desktop', album, play_id=play_id,
+                    track_length_seconds=length, total_played_seconds=total, end_position_seconds=end)
+                if accepted is False:
+                    raise ValueError('История прослушивания не принята.')
+            except Exception:
+                if self.music.client is client:
+                    self.feedback_error = 'Не удалось обновить историю прослушивания в Яндекс Музыке.'
+                    self.publish()
+
+        self.spawn(send())
+
+    def schedule_ratings(self):
+        client, revision = self.music.client, self.music.rating_revision
+        if self.demo or not client or (self.rating_task and not self.rating_task.done()):
+            return
+        cached = self.music.cache.get('ratings')
+        if cached and time.monotonic() - cached[0] <= 30:
+            return
+
+        async def refresh():
+            await self.music.ratings([])
+            if self.music.client is not client or self.music.rating_revision != revision:
+                return
+            current = self.playback.get('track')
+            if current and not local_id(current['id']):
+                tracks = [t for t in self.queue.tracks if track_key(t['id']) == track_key(current['id'])]
+                before = current.get('liked'), current.get('disliked')
+                self.music.apply_cached_ratings([*tracks, current])
+                if before != (current.get('liked'), current.get('disliked')):
+                    self.publish()
+
+        self.rating_task = self.spawn(refresh())
+
+    async def start_track(self, index, position=0, paused=False, resume_play=False, destination=None):
         epoch = self.operation_epoch
+        target = destination or self.output
         if not 0 <= index < len(self.queue.tracks):
             raise ValueError('Выбери трек в очереди.')
         self.queue.ensure_entries()
         entry_id = self.queue.tracks[index]['queueEntryId']
-        next_id = self.queue.tracks[index]['id']
-        if self.downloads.has(next_id):
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.report_listen(), .5)
-        else:
-            await self.report_listen()
-        self.require_operation(epoch)
+        old_entry = (self.playback.get('track') or {}).get('queueEntryId')
+        resume_play = bool(resume_play and self.play_id and old_entry == entry_id)
+        report = None if resume_play else self.listening_report()
         index = self.queue.entry_index(entry_id)
         t = self.queue.tracks[index]
         if local_id(t.get('id')):
@@ -457,44 +636,65 @@ class App:
             self.queue.tracks[index] = t
         cached = self.downloads.cached(t['id']) if not self.demo else None
         if cached:
-            t = {**t, **{k: v for k, v in cached.items() if k not in ('id', 'liked', 'disliked')},
+            t = {**t, **{k: v for k, v in cached.items() if k not in ('id', 'liked', 'disliked', '_wave')},
                  'available': True}
             self.queue.tracks[index] = t
         elif t.get('offlineOnly'):
             raise LocalFileUnavailable('Скачанный аудиофайл отсутствует.')
         elif not self.demo and not local_id(t.get('id')):
             t.pop('downloaded', None)
-            await self.music.ratings([t])
-            self.require_operation(epoch)
-        await self.check_content(t)
+        try:
+            await self.check_content(t)
+        except NotFoundError as e:
+            raise AudioUnavailable('Трек недоступен в каталоге Яндекса.') from e
         self.require_operation(epoch)
         if t.get('available') is False:
-            raise ValueError('Этот трек недоступен для воспроизведения.')
-        if self.output == 'station' and not self.demo and self.connection != 'connected':
+            raise AudioUnavailable('Этот трек недоступен для воспроизведения.')
+        if target == 'station' and not self.demo and self.connection != 'connected':
             raise ValueError('Сначала подключи Станцию в меню устройств.')
         from_disk = bool(cached or local_id(t['id']))
         url = None
-        if self.output == 'local' and not self.demo:
-            url = await (self.local_media.audio(t['id']) if from_disk else self.stream(t['id']))
+        if target == 'local' and not self.demo:
+            try:
+                url = await (self.local_media.audio(t['id']) if from_disk else self.stream(t['id']))
+            except NotFoundError as e:
+                raise AudioUnavailable('Яндекс не вернул аудио этого трека.') from e
         self.require_operation(epoch)
         self.expected = track_key(t['id'])
         self.station_local_ended = False
         self.station_continuation = None
         self.starting_until = time.monotonic() + 12
         station_state = None
-        if self.output == 'station' and not self.demo:
+        if target == 'station' and not self.demo:
             if from_disk:
                 url_ = await self.local_media.audio(t['id'], self.station.device['host'])
+                if destination == 'station':
+                    self.handoff_station_started = True
                 station_state = await self.station.play_local(t, url_, position, paused)
             else:
+                if destination == 'station':
+                    self.handoff_station_started = True
                 station_state = await self.station.play_track(t['id'], position, paused)
             self.require_operation(epoch)
         index = self.queue.entry_index(entry_id)
+        if not resume_play:
+            self.report_listen(report)
+            self.play_id = str(uuid.uuid4())
+            self.wave_playing_at = None
+            self.wave_played = 0
+            self.total_played = 0
+        elif destination is not None:
+            self.wave_played = self.wave_seconds()
+            self.wave_playing_at = None
         self.queue.index, self.queue.owned = index, True
+        self.output = target
         self.generation += 1
-        self.play_id = str(uuid.uuid4())
-        self.total_played = 0
+        self.failed_audio_generation = None
+        self.wave_resume_pending = False
         self.last_local_report = None
+        if not from_disk and not self.demo and not local_id(t['id']):
+            self.music.apply_cached_ratings([t])
+            self.schedule_ratings()
         self.playback = {'track': t, 'playing': not paused if self.demo else False,
             'position': position, 'duration': t['duration'], 'volume': self.playback['volume'],
             'positionAt': time.time() * 1000, 'transitioning': not self.demo}
@@ -506,11 +706,12 @@ class App:
             emit('local', {'action': 'load', 'url': url, 'track': t, 'position': position, 'paused': paused,
                            'localAsset': url.startswith(self.local_media.loopback + '/'), 'generation': self.generation, 'volume': 1 if self.sync_volume else self.playback['volume']})
         self.publish(True)
-        if self.radio and not self.demo:
-            self.spawn(self.radio_feedback('trackStarted', t, radio=dict(self.radio)))
+        self.schedule_wave_refill()
 
-    async def advance(self, direction=1, automatic=False, expected_entry=None):
+    async def advance(self, direction=1, automatic=False, expected_entry=None, failed_current=False, local_generation=None):
         async with self.lock:
+            if local_generation is not None and (local_generation != self.generation or self.output != 'local'):
+                return
             if expected_entry and (self.queue.current or {}).get('queueEntryId') != expected_entry:
                 return
             if self.advancing:
@@ -526,47 +727,39 @@ class App:
                     await self.station.command({'command': 'next' if direction > 0 else 'prev'})
                     return
                 current = self.queue.current
-                next_index = self.queue.next_index(direction, automatic)
-                next_cached = next_index is not None and self.downloads.has(self.queue.tracks[next_index]['id'])
-                if self.radio and current and direction > 0 and not self.demo:
-                    feedback = self.radio_feedback('trackFinished' if automatic else 'skip', current,
-                        radio=dict(self.radio), played=self.current_position() if self.output == 'station' else self.total_played)
-                    if next_cached:
-                        self.spawn(feedback)
-                    else:
-                        await feedback
-                self.require_operation(epoch)
-                # A finite queue ends; a radio queue must ask for more, including when
-                # its entire remaining tail is blocked by the local explicit filter.
+                if current and not failed_current and (direction > 0 or self.queue.next_index(direction) is not None):
+                    self.end_wave_track('trackFinished' if automatic else 'skip', current)
                 refills = 0
                 refill_limit = search_limit(self.block_explicit)
-                if self.radio and direction > 0 and not next_cached and self.queue.index >= len(self.queue.tracks) - 2:
-                    await self.topup_radio(max_batches=1)
-                    self.require_operation(epoch)
-                    refills += 1
-                    if not self.queue.owned:
-                        return
                 checked = set()
                 missing = 0
                 while True:
-                    probe = copy.deepcopy(self.queue)
-                    next_ = probe.next_index(direction, automatic)
+                    wrap = not (self.radio and direction > 0)
+                    next_ = self.queue.next_index(direction, automatic, wrap=wrap)
                     walked = set()
-                    while next_ is not None and next_ not in walked:
-                        walked.add(next_)
-                        if next_ not in checked:
-                            checked.add(next_)
+                    while next_ is not None:
+                        entry = self.queue.tracks[next_]['queueEntryId']
+                        if entry in walked:
+                            break
+                        walked.add(entry)
+                        if entry not in checked:
+                            checked.add(entry)
                             try:
                                 self.require_operation(epoch)
                                 await self.start_track(next_)
-                                if missing: emit('notice', {'message': f'Пропущено недоступных локальных файлов: {missing}. Их можно найти заново в коллекции.'})
+                                if missing:
+                                    emit('notice', {'message': f'Пропущено недоступных треков: {missing}.'})
                                 return
                             except ContentRestricted:
                                 pass
-                            except LocalFileUnavailable:
+                            except (LocalFileUnavailable, AudioUnavailable):
                                 missing += 1
-                        probe.index = next_
-                        next_ = probe.next_index(direction, automatic=False)
+                        # A background refill can trim the played prefix while a candidate loads.
+                        try:
+                            cursor = self.queue.entry_index(entry)
+                        except ValueError:
+                            cursor = self.queue.index
+                        next_ = self.queue.next_index(direction, after=cursor, wrap=wrap)
                     if self.radio and direction > 0 and refills < refill_limit and not self.demo:
                         await self.topup_radio(max_batches=1)
                         self.require_operation(epoch)
@@ -602,8 +795,17 @@ class App:
             self.operation_epoch += 1
             self.station_pause_until = time.monotonic() + 3
             self.station_local_ended = False
+        if action == 'play' and self.wave_resume_pending and self.radio and self.queue.current:
+            async with self.lock:
+                if self.wave_resume_pending and self.radio and self.queue.current:
+                    return await self.start_track(self.queue.index, self.current_position(), resume_play=True)
         if action == 'play' and self.queue.owned and self.queue.current and track_key((self.playback.get('track') or {}).get('id')) != track_key(self.queue.current['id']):
             return await self.start_track(self.queue.index)
+        if (action == 'play' and self.output == 'local' and self.failed_audio_generation == self.generation
+                and self.queue.owned and self.queue.current):
+            async with self.lock:
+                if self.failed_audio_generation == self.generation and self.queue.current:
+                    return await self.start_track(self.queue.index, self.current_position(), resume_play=True)
         if action == 'play' and self.playback.get('track'):
             epoch = self.operation_epoch
             await self.check_content(self.playback['track'])
@@ -655,64 +857,116 @@ class App:
             self.volume_seen = self.volume_device.write(value)
         self.publish()
 
-    async def radio_feedback(self, kind, t, radio=None, played=None):
-        context = radio if radio is not None else self.radio
-        if not context:
+    async def new_wave(self, selected=None):
+        client = self.music.client
+        seeds, diversity = await wave_seeds(client, selected)
+        uid = str((self.profile or {}).get('uid', ''))
+        history = self.wave_history.setdefault(uid, {}).setdefault(diversity, [])
+        return WaveRadio(client, seeds, history, diversity)
+
+    def wave_seconds(self):
+        running = time.monotonic() - self.wave_playing_at if self.wave_playing_at is not None else 0
+        return self.wave_played + running
+
+    def update_wave_playback(self):
+        t = self.queue.current
+        playing = (self.radio and self.queue.owned and t and t.get('_wave') and self.play_id
+                   and self.playback['playing'] and not self.playback['transitioning']
+                   and self.wave_ended_play != self.play_id
+                   and track_key((self.playback.get('track') or {}).get('id')) == track_key(t['id']))
+        now = time.monotonic()
+        if not playing:
+            if self.wave_playing_at is not None:
+                self.wave_played += now - self.wave_playing_at
+                self.wave_playing_at = None
+            return False
+        if self.wave_playing_at is None:
+            self.wave_playing_at = now
+        if self.wave_started_play == self.play_id:
+            return False
+        self.wave_started_play = self.play_id
+        self.radio.remember(t['id'])
+        self.start_wave_session(t)
+        self.radio_feedback('trackStarted', t)
+        return True
+
+    def start_wave_session(self, t):
+        session = t['_wave'][0]
+        if session not in self.wave_started_sessions:
+            self.wave_started_sessions.add(session)
+            self.radio_feedback('radioStarted', t)
+
+    def end_wave_track(self, kind, t):
+        if not (self.radio and self.play_id and t.get('_wave') and self.wave_ended_play != self.play_id):
             return
-        try:
-            seconds = (self.total_played if played is None else played) if kind in ('trackFinished', 'skip') else None
-            await send_feedback(self.music.client, context, kind, t['id'], seconds)
-        except Exception:
-            self.feedback_error = 'Не удалось отправить обратную связь «Моей волне».'
-            self.publish()
+        started = self.wave_started_play == self.play_id
+        if not started and kind != 'skip':
+            return
+        self.start_wave_session(t)
+        self.wave_ended_play = self.play_id
+        self.radio_feedback(kind, t, self.wave_seconds() if started else 0)
 
-    async def radio_batch(self, context, cursor=None):
-        next_cursor = context.get('cursor') or cursor
-        epoch = self.operation_epoch
-        result = await fetch_batch(self.music.client, context, next_cursor, self.block_explicit)
-        self.require_operation(epoch)
-        if result is None:
-            return []
-        candidates = []
-        for item in result.sequence or []:
-            if not item.track:
-                continue
-            candidate = track(item.track)
-            context['cursor'] = candidate['id']
-            if not candidate['available']:
-                continue
-            if self.block_explicit and candidate.get('explicit'):
-                # Move the recommendation cursor beyond filtered songs instead of
-                # repeatedly requesting the same explicit-only batch.
-                await self.radio_feedback('skip', candidate,
-                    radio={**context, 'batch': result.batch_id}, played=0)
-                continue
-            candidates.append(candidate)
-        self.require_operation(epoch)
-        context['batch'] = result.batch_id
-        return candidates
+    def radio_feedback(self, kind, t, played=None):
+        ref = t.get('_wave')
+        context = self.radio
+        if not context or not ref or self.demo:
+            return
+        context.queue_feedback(ref, kind, None if kind == 'radioStarted' else t['id'], played)
+        self.schedule_wave_feedback(context)
 
-    async def topup_radio(self, max_batches=None):
+    def schedule_wave_feedback(self, context):
+        if not context.pending_feedback or (context.feedback_task and not context.feedback_task.done()):
+            return
+
+        async def send():
+            # Give an imminent refill a chance to take the events in its own request.
+            await asyncio.sleep(.2)
+            if not await context.flush_feedback() and self.music.client is context.client:
+                self.feedback_error = 'Не удалось отправить обратную связь «Моей волне».'
+                self.publish()
+
+        context.feedback_task = self.spawn(send())
+
+    def wave_tail(self):
+        return self.queue.tracks[max(0, self.queue.index):]
+
+    def wave_needed(self):
+        ahead = sum(t['available'] and not (self.block_explicit and t.get('explicit')) for t in self.wave_tail()[1:])
+        return max(0, WAVE_AHEAD - ahead)
+
+    async def topup_radio(self, max_batches=1, fill_preview=False):
         context = self.radio
         if not context:
             return
-        for _ in range(search_limit(self.block_explicit) if max_batches is None else min(20, max_batches)):
-            if self.radio is not context or not self.queue.owned:
+        epoch = self.operation_epoch
+
+        def valid():
+            return self.radio is context and self.queue.owned and self.operation_epoch == epoch
+
+        for _ in range(2 if fill_preview else 1):
+            try:
+                additions = await context.fill(self.wave_tail, self.wave_needed, self.block_explicit,
+                                               max_batches, valid, start_early=True)
+            finally:
+                self.schedule_wave_feedback(context)
+            if not additions or not valid():
                 return
-            candidates = await self.radio_batch(context, self.queue.current['id'] if self.queue.current else None)
-            if self.radio is not context or not self.queue.owned:
-                return
-            existing = {track_key(t['id']) for t in self.queue.tracks[max(0, self.queue.index):]}
-            additions = []
-            for candidate in candidates:
-                key = track_key(candidate['id'])
-                if key not in existing:
-                    additions.append(candidate)
-                    existing.add(key)
+            trim = min(max(0, len(self.queue.tracks) + len(additions) - 5000), self.queue.index)
+            if trim:
+                self.queue.tracks = self.queue.tracks[trim:]
+                self.queue.index -= trim
             self.queue.add(additions)
             self.publish(True)
-            if additions:
+            if not self.wave_needed():
                 return
+
+    def schedule_wave_refill(self):
+        context = self.radio
+        if not context or self.demo or (context.refill_task and not context.refill_task.done()):
+            return
+        if not self.wave_needed():
+            return
+        context.refill_task = self.spawn(self.topup_radio(fill_preview=True))
 
     def capture_device_volume(self):
         if self.volume_backup is None and self.volume_device is not None:
@@ -770,7 +1024,7 @@ class App:
             if self.demo and self.playback['playing']:
                 if self.current_position() >= self.playback['duration']:
                     await self.advance(automatic=True)
-                self.publish()
+                self.publish(playback_only=True)
             elif self.output == 'station' and self.queue.owned and self.connection == 'connected' and not self.advancing:
                 p = self.playback
                 # Require fresh device evidence. Never advance a sleeping/disconnected Station on a wall-clock timer.
@@ -880,6 +1134,7 @@ class App:
             self.publish(True)
             return True
         if method == 'prepareShutdown':
+            self.checkpoint_wave(force=True)
             await self.stop_downloads()
             self.restore_device_volume()
             return True
@@ -917,6 +1172,12 @@ class App:
         if method == 'boot':
             saved = p.get('saved') or {}
             self.block_explicit = saved.get('blockExplicit') is True
+            for uid, modes in (saved.get('waveHistory') or {}).items():
+                if isinstance(modes, dict):
+                    self.wave_history[uid] = {
+                        mode: [id_ for id_ in ids[-WAVE_HISTORY:] if isinstance(id_, str)]
+                        for mode, ids in modes.items() if isinstance(ids, list)
+                    }
             if saved.get('syncVolume') is True:
                 try:
                     from system_volume import native_volume
@@ -926,7 +1187,8 @@ class App:
                 except Exception:
                     emit('notice', {'message': 'Системная громкость недоступна. Синхронизация выключена.'})
             q = saved.get('queue') or {}
-            self.queue.tracks = q.get('tracks', [])
+            saved_tracks = q.get('tracks', [])
+            self.queue.tracks = [{k: v for k, v in t.items() if k != '_wave'} for t in saved_tracks]
             self.queue.ensure_entries()
             self.queue.original = self.queue.tracks.copy()
             self.queue.index = min(max(-1, int(q.get('index', -1))), len(self.queue.tracks) - 1)
@@ -940,6 +1202,7 @@ class App:
             if token:
                 try:
                     await self.login_music(token)
+                    self.restore_wave(saved, saved_tracks)
                 except Exception:
                     emit('notice', {'message': 'Сохранённый вход в Музыку истёк. Войди заново.'})
             if self.cookie or self.music_token:
@@ -1039,78 +1302,127 @@ class App:
                 self.connection = 'connected'
                 self.publish()
                 return self.snapshot()
-            return await self.connect(p['id'], p.get('host'), p.get('identity'), p.get('allowAmbiguous', False))
+            async with self.lock:
+                self.require_operation(epoch)
+                return await self.connect(p['id'], p.get('host'), p.get('identity'), p.get('allowAmbiguous', False))
         if method == 'output':
-            target = p['output']
-            if target not in ('local', 'station'):
-                raise ValueError('Неизвестное устройство.')
-            if target == self.output:
-                return self.snapshot()
-            if (p.get('transfer', True) and self.output == 'station' and target == 'local'
-                    and self.playback['track'] and not self.queue.owned and not self.demo):
-                self.require_music()
-                values = await self.music.client.tracks(self.playback['track']['id'])
-                if values:
-                    self.queue.replace([track(values[0])], 0, 'Со Станции')
-            if target == 'station' and not self.demo and self.connection != 'connected':
-                raise ValueError('Сначала выбери и подключи Станцию.')
-            old = self.output
-            pos, playing = self.current_position(), self.playback['playing']
-            previous_playback = copy.deepcopy(self.playback)
-            if old == 'local': self.local_volume_backup = self.playback['volume']
-            if target == 'local':
-                self.restore_device_volume()
-                if self.sync_volume and self.volume_device is not None:
-                    self.playback['volume'] = self.volume_device.read()
-                elif self.local_volume_backup is not None:
-                    self.playback['volume'] = self.local_volume_backup
-            if old == 'local':
-                emit('local', {'action': 'pause'})
-            self.output = target
-            try:
-                if p.get('transfer', True) and self.queue.current and self.queue.owned:
-                    await self.start_track(self.queue.index, pos, paused=not playing)
-                elif target == 'station' and self.station_playback:
-                    self.playback = self.station_playback.copy()
-                else:
-                    self.playback.update({'track': None, 'playing': False, 'position': 0, 'duration': 0})
-            except Exception:
-                if self.operation_epoch != epoch:
+            async with self.lock:
+                self.require_operation(epoch)
+                target = p['output']
+                if target not in ('local', 'station'):
+                    raise ValueError('Неизвестное устройство.')
+                if target == self.output:
+                    return self.snapshot()
+                if (p.get('transfer', True) and self.output == 'station' and target == 'local'
+                        and self.playback['track'] and not self.queue.owned and not self.demo):
+                    self.require_music()
+                    values = await self.music.client.tracks(self.playback['track']['id'])
+                    if values:
+                        self.queue.replace([track(values[0])], 0, 'Со Станции')
+                if target == 'station' and not self.demo and self.connection != 'connected':
+                    raise ValueError('Сначала выбери и подключи Станцию.')
+                old = self.output
+                pos, playing = self.current_position(), self.playback['playing']
+                previous_playback = copy.deepcopy(self.playback)
+                if old == 'local': self.local_volume_backup = self.playback['volume']
+                if target == 'local':
+                    self.restore_device_volume()
+                    if self.sync_volume and self.volume_device is not None:
+                        self.playback['volume'] = self.volume_device.read()
+                    elif self.local_volume_backup is not None:
+                        self.playback['volume'] = self.local_volume_backup
+                transferring = p.get('transfer', True) and self.queue.current and self.queue.owned
+                if transferring and target == 'local' and not self.demo:
+                    self.handoff_ready = (asyncio.Event(), playing)
+                try:
+                    if transferring:
+                        await self.start_track(self.queue.index, pos, paused=not playing, resume_play=True, destination=target)
+                        if self.handoff_ready:
+                            await asyncio.wait_for(self.handoff_ready[0].wait(), 10)
+                            self.require_operation(epoch)
+                            if self.failed_audio_generation == self.generation:
+                                raise ValueError('Компьютер не смог открыть аудио.')
+                        if old == 'station' and not self.demo and self.station and playing:
+                            await self.station.stop_confirmed()
+                            self.require_operation(epoch)
+                    else:
+                        self.output = target
+                        if target == 'station' and self.station_playback:
+                            self.playback = self.station_playback.copy()
+                        else:
+                            self.playback.update({'track': None, 'playing': False, 'position': 0, 'duration': 0})
+                except (Exception, asyncio.CancelledError):
+                    if target == 'local':
+                        emit('local', {'action': 'pause'})
+                    elif self.handoff_station_started and self.station and not self.demo:
+                        with suppress(Exception):
+                            await self.station.command({'command': 'stop'})
+                    if self.operation_epoch == epoch:
+                        self.output = old
+                        self.playback = (self.station_playback or previous_playback).copy() if old == 'station' else previous_playback
+                        self.publish(True)
                     raise
-                self.output = old
-                self.playback = previous_playback
-                self.playback.update({'position': pos, 'positionAt': time.time() * 1000})
-                if old == 'local' and playing:
-                    emit('local', {'action': 'play'})
-                self.publish()
-                raise
-            if old == 'local':
-                emit('local', {'action': 'pause'})
-            elif not self.demo and self.station and p.get('transfer', True) and playing:
-                await self.station.command({'command': 'stop'})
-            self.publish(True)
-            return self.snapshot()
+                finally:
+                    self.handoff_ready = None
+                    self.handoff_station_started = False
+                if old == 'local':
+                    emit('local', {'action': 'pause'})
+                self.publish(True)
+                return self.snapshot()
         if method == 'localState':
             if self.output != 'local' or self.demo or p.get('generation') != self.generation:
                 return None
+            was_playing, old_position = self.playback['playing'], self.playback['position']
             self.playback.update({'playing': bool(p.get('playing')), 'position': max(0, float(p.get('position', 0))),
                 'duration': float(p.get('duration') or self.playback['duration']), 'positionAt': time.time() * 1000,
                 'transitioning': bool(p.get('loading'))})
             now = time.monotonic()
-            if self.last_local_report is not None and self.playback['playing']:
+            if self.last_local_report is not None:
                 self.total_played += min(2, now - self.last_local_report)
-            self.last_local_report = now
-            self.publish()
+            self.last_local_report = now if self.playback['playing'] and not self.playback['transitioning'] else None
+            self.publish(playback_only=True)
+            if self.handoff_ready and not self.playback['transitioning']:
+                ready, must_play = self.handoff_ready
+                if not must_play or self.playback['playing']:
+                    ready.set()
+            if not self.playback['playing'] and (was_playing or abs(self.playback['position'] - old_position) > .25):
+                self.checkpoint_wave(force=True)
             return None
         if method == 'localEnded':
             if self.output == 'local' and p.get('generation') == self.generation:
-                await self.advance(automatic=True)
+                await self.advance(automatic=True, local_generation=p['generation'])
             return None
         if method == 'localError':
-            if p.get('generation') == self.generation:
-                self.playback.update({'playing': False, 'transitioning': False})
-                self.publish()
-                emit('notice', {'message': 'Не удалось воспроизвести аудио. Попробуй запустить трек ещё раз; проверь интернет и Плюс.'})
+            if self.output != 'local' or p.get('generation') != self.generation or self.demo:
+                return None
+            self.failed_audio_generation = self.generation
+            self.playback.update({'playing': False, 'transitioning': False})
+            self.publish(playback_only=True)
+            if self.handoff_ready:
+                self.handoff_ready[0].set()
+                return None
+            current = self.queue.current
+            if (self.queue.owned and current and not local_id(current['id']) and not self.downloads.has(current['id'])
+                    and self.play_id and self.retried_audio_play != self.play_id and p.get('code') in (2, 4)):
+                async with self.lock:
+                    if (p.get('generation') != self.generation or self.operation_epoch != epoch
+                            or self.retried_audio_play == self.play_id):
+                        return None
+                    self.retried_audio_play = self.play_id
+                    try:
+                        await self.start_track(self.queue.index, self.current_position(), resume_play=True)
+                        return None
+                    except AudioUnavailable:
+                        if self.radio:
+                            self.queue.current['available'] = False
+                    except ActionSuperseded:
+                        return None
+                    except Exception:
+                        pass
+                if self.radio and self.queue.current and not self.queue.current['available']:
+                    await self.advance(failed_current=True)
+                    return None
+            emit('notice', {'message': 'Не удалось воспроизвести аудио. Нажми Play, чтобы заново получить ссылку.'})
             return None
         if method == 'control':
             await self.control(p['action'], p.get('value'))
@@ -1134,18 +1446,11 @@ class App:
                     if not 0 <= index < len(self.queue.tracks):
                         raise ValueError('Выбери трек в очереди.')
                     entry_id = self.queue.tracks[index]['queueEntryId']
-                    if self.radio and self.queue.current and index != self.queue.index and not self.demo:
-                        await self.radio_feedback('skip', self.queue.current, radio=dict(self.radio),
-                            played=self.current_position() if self.output == 'station' else self.total_played)
+                    if self.queue.current and index != self.queue.index:
+                        self.end_wave_track('skip', self.queue.current)
                     self.require_operation(epoch)
                     # Resolve again after network waits: shuffle can move this occurrence.
                     await self.start_track(self.queue.entry_index(entry_id))
-                    index = self.queue.index
-                    if self.radio and index >= len(self.queue.tracks) - 2 and not self.demo:
-                        try:
-                            await self.topup_radio()
-                        except Exception:
-                            emit('notice', {'message': 'Не удалось пополнить Мою волну. Текущий трек продолжает играть; «Следующий» повторит запрос.'})
                 elif action == 'move':
                     if p.get('entryId'):
                         from_ = self.queue.entry_index(p['entryId'])
@@ -1166,7 +1471,7 @@ class App:
                     tracks = p['tracks']
                     if len(self.queue.tracks) + len(tracks) > 5000 or any(not re_valid_track(t, self.demo) for t in tracks):
                         raise ValueError('Слишком большая очередь или некорректный трек.')
-                    self.queue.add(tracks, bool(p.get('next')))
+                    self.queue.add([{k: v for k, v in t.items() if k != '_wave'} for t in tracks], bool(p.get('next')))
                 elif action == 'clear':
                     # Keep current song, clear only the upcoming queue.
                     current = self.queue.current
@@ -1248,14 +1553,10 @@ class App:
                 result = await self.music.wave_settings(p.get('settings'))
                 if p.get('settings') is not None and self.radio and self.queue.owned and self.queue.current:
                     current = self.queue.current
-                    context = {'id': 'user:onyourwave'}
-                    additions = []
-                    for _ in range(search_limit(self.block_explicit)):
-                        self.require_operation(epoch)
-                        candidates = await self.radio_batch(context, current['id'])
-                        additions = [t for t in candidates if track_key(t['id']) != track_key(current['id'])]
-                        if additions:
-                            break
+                    context = await self.new_wave(p['settings'])
+                    additions = await context.fill(lambda: [current], lambda: WAVE_AHEAD,
+                                                   self.block_explicit, search_limit(self.block_explicit),
+                                                   lambda: self.operation_epoch == epoch, start_early=True)
                     self.require_operation(epoch)
                     if not additions:
                         raise ValueError('Настройки сохранены. Яндекс пока не вернул новые треки; прежняя очередь сохранена.')
@@ -1263,7 +1564,10 @@ class App:
                     self.queue.shuffled = False
                     self.queue.original = []
                     self.radio = context
+                    if self.play_id and self.wave_started_play == self.play_id:
+                        context.remember(current['id'])
                     self.publish(True)
+                    self.schedule_wave_refill()
                 return result
         if method == 'releases':
             if p.get('refresh'): self.music.cache.pop('releases', None)
@@ -1313,6 +1617,9 @@ class App:
                     if t.get('id') == p['id']:
                         t[key] = p[key]
                         if p[key]: t['disliked' if key == 'liked' else 'liked'] = False
+                if entry and current.get('_wave'):
+                    self.radio_feedback(method if p[key] else f'un{method}', current,
+                                        self.wave_seconds() if method == 'dislike' and p[key] else None)
                 self.publish(True)
                 skip = method == 'dislike' and p[key] and entry and (self.queue.current or {}).get('queueEntryId') == entry
             if skip:
@@ -1323,13 +1630,11 @@ class App:
             return True
         if method == 'wave':
             async with self.lock:
-                context = {'id': 'user:onyourwave'}
-                tracks = []
-                for _ in range(search_limit(self.block_explicit)):
-                    self.require_operation(epoch)
-                    tracks = await self.radio_batch(context)
-                    if tracks:
-                        break
+                context = await self.new_wave()
+                tracks = await context.fill(lambda: [], lambda: WAVE_AHEAD + 1,
+                                            self.block_explicit, search_limit(self.block_explicit),
+                                            lambda: self.operation_epoch == epoch, start_early=True)
+                self.require_operation(epoch)
                 if not tracks:
                     raise ValueError('Моя волна пока не вернула подходящие треки. Попробуй ещё раз.')
                 old, old_radio = copy.deepcopy(self.queue), self.radio
@@ -1342,7 +1647,6 @@ class App:
                     if self.operation_epoch == epoch:
                         self.queue, self.radio = old, old_radio
                     raise
-                self.spawn(self.radio_feedback('radioStarted', tracks[0]))
             return self.snapshot()
         raise ValueError('Неизвестное действие.')
 

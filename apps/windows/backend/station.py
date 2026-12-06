@@ -219,6 +219,16 @@ class Station:
         finally:
             self.pending.pop(request_id, None)
 
+    async def stop_confirmed(self):
+        if self.latest_state and self.latest_state.get('playing') is False:
+            return
+        revision = self.state_revision
+        await self.command({'command': 'stop'})
+        try:
+            await self.wait_state(lambda state: not state.get('playing'), revision, timeout=4)
+        except asyncio.TimeoutError:
+            raise ValueError('Станция не подтвердила остановку.') from None
+
     async def close(self):
         self.closed = True
         if self.ws:

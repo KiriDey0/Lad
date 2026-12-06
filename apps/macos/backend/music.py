@@ -6,7 +6,7 @@ import time
 from collections import Counter
 from datetime import date, timedelta
 from yandex_music import ClientAsync
-from core import cover_url, parse_lrc
+from core import cover_url, parse_lrc, track_key
 
 
 def track(t):
@@ -48,6 +48,8 @@ class Music:
     def __init__(self):
         self.client = None
         self.cache = {}
+        self.rating_revision = 0
+        self.rating_refresh = asyncio.Lock()
 
     async def login(self, token):
         client = await ClientAsync(token).init()
@@ -57,23 +59,35 @@ class Music:
         return {'name': status.account.display_name or status.account.login,
                 'uid': str(status.account.uid), 'plus': bool(status.plus and status.plus.has_plus)}
 
-    async def ratings(self, tracks):
-        # Read both lists together, but preserve unknown values on a failed request.
-        if not self.client: return tracks
+    def apply_cached_ratings(self, tracks):
         cached = self.cache.get('ratings')
-        if not cached or time.monotonic() - cached[0] > 30:
-            async def fetch(name):
-                return await getattr(self.client, name)()
-            values = await asyncio.gather(fetch('users_likes_tracks'),
-                fetch('users_dislikes_tracks'), return_exceptions=True)
-            sets = [None if isinstance(v, Exception) else {str(t.id) for t in (v.tracks if v else []) or []} for v in values]
-            cached = (time.monotonic(), sets)
-            self.cache['ratings'] = cached
+        if not cached:
+            return tracks
         for t in tracks:
             for name, ids in zip(('liked', 'disliked'), cached[1]):
                 if ids is not None:
-                    t[name] = str(t['id']) in ids
+                    t[name] = track_key(t['id']) in ids
         return tracks
+
+    async def ratings(self, tracks):
+        client, revision = self.client, self.rating_revision
+        if not client:
+            return tracks
+        async with self.rating_refresh:
+            if self.client is not client or revision != self.rating_revision:
+                return tracks
+            cached = self.cache.get('ratings')
+            if not cached or time.monotonic() - cached[0] > 30:
+                async def fetch(name):
+                    return await getattr(client, name)()
+                values = await asyncio.gather(fetch('users_likes_tracks'), fetch('users_dislikes_tracks'),
+                                              return_exceptions=True)
+                if self.client is not client or revision != self.rating_revision:
+                    return tracks
+                sets = [None if isinstance(v, Exception) else {track_key(t.id) for t in (v.tracks if v else []) or []}
+                        for v in values]
+                self.cache['ratings'] = (time.monotonic(), sets)
+        return self.apply_cached_ratings(tracks)
 
     async def set_rating(self, id_, kind, enabled):
         if not str(id_).isdigit() or not isinstance(enabled, bool):
@@ -83,6 +97,7 @@ class Music:
         if not await method(id_):
             raise ValueError('Яндекс не подтвердил изменение отметки.')
         # Yandex's add endpoints atomically clear the opposite mark.
+        self.rating_revision += 1
         self.cache.pop('ratings', None)
         self.cache.pop('releases', None)
         return True

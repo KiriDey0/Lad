@@ -38,6 +38,7 @@ data class Track(
     val liked: Boolean = false,
     val queueEntryId: String = "",
     val disliked: Boolean = false,
+    val waveRef: WaveTrackRef? = null,
 ) {
     val isLocal get() = id.startsWith("local-track-")
 

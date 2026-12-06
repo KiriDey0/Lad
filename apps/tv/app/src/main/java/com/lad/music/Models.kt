@@ -36,6 +36,7 @@ data class Track(
     val available: Boolean = true,
     val explicit: Boolean = false,
     val liked: Boolean = false,
+    val waveRef: WaveTrackRef? = null,
 ) {
     val isLocal get() = id.startsWith("local-track-")
 

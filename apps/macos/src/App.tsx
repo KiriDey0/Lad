@@ -289,17 +289,26 @@ export default function App() {
   useEffect(() => {
     let active = true;
     let receivedState = false;
+    let pendingPlayback: State["playback"] | undefined;
     const off = bridge.onEvent(({ event, data }) => {
       if (event === "state") {
         receivedState = true;
         setState(data);
+      } else if (event === "playback") {
+        if (receivedState) setState((previous) => ({ ...previous, playback: data }));
+        else pendingPlayback = data;
       }
       if (event === "notice") notice(data.message);
     });
     void bridge
       .rpc<State>("snapshot")
       .then((snapshot) => {
-        if (active && !receivedState) setState(snapshot);
+        if (active && !receivedState) {
+          receivedState = true;
+          setState(pendingPlayback && pendingPlayback.positionAt >= snapshot.playback.positionAt
+            ? { ...snapshot, playback: pendingPlayback }
+            : snapshot);
+        }
       })
       .catch(() => {});
     return () => {

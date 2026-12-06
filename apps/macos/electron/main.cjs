@@ -80,9 +80,11 @@ const allowed = new Set([
 const dataPath = () => app.getPath("userData");
 const secretPath = () => path.join(dataPath(), "session.enc");
 const queuePath = () => path.join(dataPath(), "queue.json");
+const waveProgressPath = () => path.join(dataPath(), "wave-progress.json");
 const statePath = () => path.join(dataPath(), "window.json");
 let secrets = {},
-  queueState = {};
+  queueState = {},
+  waveProgress;
 let lastState;
 let readWavePower = () => ({fps: 30});
 function loadSession() {
@@ -95,6 +97,15 @@ function loadSession() {
   try {
     queueState = JSON.parse(fs.readFileSync(queuePath(), "utf8"));
   } catch {}
+  try {
+    waveProgress = JSON.parse(fs.readFileSync(waveProgressPath(), "utf8"));
+  } catch {}
+}
+function writeStateFile(file, data) {
+  fs.mkdirSync(dataPath(), { recursive: true });
+  const temp = `${file}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(data), { mode: 0o600 });
+  fs.renameSync(temp, file);
 }
 function saveSecret(data) {
   try {
@@ -213,15 +224,21 @@ function startBackend() {
     if (msg.event === "persist") {
       queueState = msg.data;
       try {
-        fs.mkdirSync(dataPath(), { recursive: true });
-        fs.writeFileSync(queuePath(), JSON.stringify(queueState), { mode: 0o600 });
+        writeStateFile(queuePath(), queueState);
       } catch { send("notice", { message: "Не удалось сохранить очередь на диск." }); }
+      return;
+    }
+    if (msg.event === "persistWaveProgress") {
+      waveProgress = msg.data;
+      try {
+        writeStateFile(waveProgressPath(), waveProgress);
+      } catch {}
       return;
     }
     if (msg.event === "ready") {
       resolveBackendStarted();
       try {
-        await rpc("boot", { credentials: secrets, saved: queueState });
+        await rpc("boot", { credentials: secrets, saved: { ...queueState, waveProgress } });
       } catch (e) {
         send("notice", { message: e.message });
       } finally {
@@ -231,6 +248,10 @@ function startBackend() {
     }
     if (msg.event === "state") {
       lastState = msg.data;
+      nowPlaying?.update(lastState);
+    }
+    if (msg.event === "playback" && lastState) {
+      lastState = { ...lastState, playback: msg.data };
       nowPlaying?.update(lastState);
     }
     if(msg.event === "local" && msg.data.action === "load" && !msg.data.localAsset && msg.data.track?.source !== "local") {

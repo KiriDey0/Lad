@@ -272,6 +272,17 @@ class StationClient(
         return confirmed
     }
 
+    suspend fun stopConfirmed() {
+        if (received.value?.json?.optBoolean("playing", true) == false) return
+        val revision = received.value?.revision ?: 0
+        command(JSONObject().put("command", "stop"))
+        try {
+            waitAfter(revision, 4500) { !it.optBoolean("playing") }
+        } catch (_: TimeoutCancellationException) {
+            throw IllegalStateException("Станция не подтвердила остановку.")
+        }
+    }
+
     fun close() {
         closed = true
         generation.incrementAndGet()

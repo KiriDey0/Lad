@@ -11,52 +11,79 @@ class WaveTest {
     private fun t(id: String, explicit: Boolean = false, available: Boolean = true) =
         Track(id, "Track $id", emptyList(), explicit = explicit, available = available)
 
+    private fun session(
+        recent: MutableList<String> = mutableListOf(),
+        fetch: suspend (List<String>, Boolean) -> List<Track>,
+    ) = WaveSession(fetch, recent, {})
+
     @Test
-    fun explicitOnlyBatchesAdvanceCursorUntilAllowedTrack() = runBlocking {
-        val calls = mutableListOf<String>()
-        val skips = mutableListOf<String>()
-        val session =
-            WaveSession(
-                { after ->
-                    calls += after
-                    val n = calls.size
-                    listOf(t("${n*2}", n < 3), t("${n*2+1}", n < 3)) to "b$n"
-                },
-                { kind, track, _, _ -> if (kind == "skip") skips += track!!.id },
-            )
-        val tracks = session.replenish(emptyList(), "1", true)
-        assertEquals(listOf("1", "3", "5"), calls)
+    fun explicitOnlyBatchesAreExcludedWhileSearchContinues() = runBlocking {
+        val queues = mutableListOf<List<String>>()
+        val wave = session { queue, block ->
+            assertTrue(block)
+            queues += queue
+            val n = queues.size
+            listOf(t("${n * 2}", explicit = n < 3), t("${n * 2 + 1}", explicit = n < 3))
+        }
+        val tracks = wave.fill({ listOf(t("1")) }, { 2 }, true, 3, { true })
+        assertEquals(listOf(listOf("1"), listOf("1", "2", "3"), listOf("1", "2", "3", "4", "5")), queues)
         assertEquals(listOf("6", "7"), tracks.map { it.id })
-        assertEquals(listOf("2", "3", "4", "5"), skips)
     }
 
     @Test
-    fun boundedSearchPreservesSessionAndRetryCursor() = runBlocking {
+    fun boundedSearchPreservesSessionAndRetryExclusions() = runBlocking {
         var calls = 0
-        val cursors = mutableListOf<String>()
-        val session =
-            WaveSession(
-                { after ->
-                    cursors += after
-                    calls++
-                    listOf(t("$calls", calls <= 20)) to "b$calls"
-                },
-                { _, _, _, _ -> },
-            )
-        assertTrue(session.replenish(emptyList(), "", true).isEmpty())
+        val queues = mutableListOf<List<String>>()
+        val wave = session { queue, _ ->
+            queues += queue
+            calls++
+            listOf(t("$calls", explicit = calls <= 20))
+        }
+        assertTrue(wave.fill({ emptyList() }, { 1 }, true, 20, { true }).isEmpty())
         assertEquals(20, calls)
-        assertEquals(listOf("21"), session.replenish(emptyList(), "", true).map { it.id })
-        assertEquals("20", cursors.last())
+        assertEquals("21", wave.fill({ emptyList() }, { 1 }, true, 1, { true }).single().id)
+        assertEquals((1..20).map(Int::toString), queues.last())
     }
 
     @Test
-    fun batchesExcludeUnavailableAndCanonicalDuplicatesButAllowPlayedHistory() = runBlocking {
-        val session =
-            WaveSession(
-                { listOf(t("2:4"), t("3"), t("3:5"), t("4", available = false), t("1")) to "new" },
-                { _, _, _, _ -> },
-            )
-        assertEquals(listOf("3", "1"), session.replenish(listOf(t("2")), "2", false).map { it.id })
+    fun recentWindowExcludesCanonicalDuplicatesAndAllowsOlderTracks() = runBlocking {
+        val recent = mutableListOf<String>()
+        val wave = session(recent) { queue, _ ->
+            assertFalse("1" in queue)
+            assertTrue("2" in queue)
+            listOf(t("2:4"), t("3"), t("52"), t("53", available = false), t("1"))
+        }
+        (1..51).forEach { wave.remember(it.toString()) }
+        assertEquals((2..51).map(Int::toString), recent)
+        val tracks = wave.fill({ emptyList() }, { 2 }, false, 1, { true })
+        assertEquals(listOf("52", "1"), tracks.map { it.id })
+    }
+
+    @Test
+    fun eachTransitionTakesOneTrackFromReserve() = runBlocking {
+        var calls = 0
+        val wave = session { _, _ ->
+            calls++
+            (1..8).map { t(it.toString()) }
+        }
+        val first = wave.fill({ emptyList() }, { WAVE_AHEAD + 1 }, false, 1, { true })
+        assertEquals(listOf("1", "2", "3", "4", "5"), first.map { it.id })
+        val next = wave.fill({ first.drop(1) }, { 1 }, false, 1, { true })
+        assertEquals("6", next.single().id)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun availableReserveIsReturnedBeforeRequestingMore() = runBlocking {
+        var requests = 0
+        val wave = session { _, _ ->
+            check(++requests == 1) { "A ready track was stalled by a network request" }
+            listOf(t("1"), t("2"))
+        }
+        wave.fill({ emptyList() }, { 1 }, false, 1, { true })
+        val next = wave.fill({ listOf(t("1")) }, { WAVE_AHEAD }, false, 1, { true }, startEarly = true)
+        assertEquals("2", next.single().id)
+        assertEquals(1, requests)
     }
 
     @Test
@@ -64,16 +91,12 @@ class WaveTest {
         val ready = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         var owned = true
-        val session =
-            WaveSession(
-                {
-                    ready.complete(Unit)
-                    release.await()
-                    listOf(t("3")) to "new"
-                },
-                { _, _, _, _ -> },
-            )
-        val job = async { session.replenish(emptyList(), "2", false, isCurrent = { owned }) }
+        val wave = session { _, _ ->
+            ready.complete(Unit)
+            release.await()
+            listOf(t("3"))
+        }
+        val job = async { wave.fill({ emptyList() }, { 1 }, false, 1, { owned }) }
         ready.await()
         owned = false
         release.complete(Unit)
@@ -81,47 +104,50 @@ class WaveTest {
     }
 
     @Test
-    fun feedbackUsesBatchFromBeforeReplenishment() = runBlocking {
-        var n = 0
-        val reports = mutableListOf<String>()
-        val session =
-            WaveSession(
-                {
-                    n++
-                    listOf(t("$n")) to "b$n"
-                },
-                { type, track, batch, seconds -> reports += "$type:${track?.id}:$batch:$seconds" },
-            )
-        session.replenish(emptyList(), "", false)
-        session.report("skip", t("1"), 90)
-        session.replenish(emptyList(), "1", false)
-        session.report("trackStarted", t("2"))
-        assertEquals(listOf("skip:1:b1:90", "trackStarted:2:b2:0"), reports)
+    fun playbackCountsPlayingTimeAndEndsOnlyOnce() {
+        val playback = WavePlayback(t("1"))
+        assertTrue(playback.update(true, 1000))
+        assertFalse(playback.update(false, 3100))
+        assertFalse(playback.update(true, 10_000))
+        assertEquals(4.1, playback.finish(12_000)!!, 0.001)
+        assertNull(playback.finish(13_000))
+    }
+
+    @Test
+    fun restoredPlaybackRetainsLogicalStartAndPlayedTime() {
+        val track = t("1").copy(waveRef = WaveTrackRef("session", "batch"))
+        val before = WavePlayback(track)
+        assertTrue(before.update(true, 1000))
+        val progress = before.progress(42_000, 31_000)
+        val restored = WavePlayback(track, WaveProgress.read(progress.json()))
+        assertTrue(restored.matches(track))
+        assertFalse(restored.update(true, 60_000))
+        assertEquals(42_000L, progress.position)
+        assertEquals(35.0, restored.finish(65_000)!!, 0.001)
+        assertEquals(progress.playId, restored.progress(47_000, 65_000).playId)
     }
 
     @Test
     fun allowedTrackInTwentiethBatchStartsWithoutAnotherClick() = runBlocking {
         var calls = 0
-        val session = WaveSession({
+        val wave = session { _, _ ->
             calls++
-            listOf(t("$calls", explicit = calls < 20)) to "b$calls"
-        }, { _, _, _, _ -> })
-        assertEquals("20", session.replenish(emptyList(), "", true).single().id)
+            listOf(t("$calls", explicit = calls < 20))
+        }
+        assertEquals("20", wave.fill({ emptyList() }, { 1 }, true, 20, { true }).single().id)
         assertEquals(20, calls)
     }
 
     @Test
     fun cancelledSearchDoesNotMakeAnotherRequest() = runBlocking {
-        var calls = 0
-        val session = WaveSession({ calls++; emptyList<Track>() to "b" }, { _, _, _, _ -> })
-        assertTrue(session.replenish(emptyList(), "", true, isCurrent = { false }).isEmpty())
-        assertEquals(0, calls)
+        val wave = session { _, _ -> error("Cancelled search sent an HTTP request") }
+        assertTrue(wave.fill({ emptyList() }, { 1 }, true, 20, { false }).isEmpty())
     }
 
     @Test
     fun disabledFilterRetainsExplicitSongs() = runBlocking {
-        val session = WaveSession({ listOf(t("1", true)) to "new" }, { _, _, _, _ -> })
-        assertEquals("1", session.replenish(emptyList(), "", false).single().id)
+        val wave = session { _, _ -> listOf(t("1", explicit = true)) }
+        assertEquals("1", wave.fill({ emptyList() }, { 1 }, false, 1, { true }).single().id)
     }
 
     @Test
